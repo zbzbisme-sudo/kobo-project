@@ -1,0 +1,546 @@
+const W = 600, H = 800;
+const WEEK_CHARS = ['', '一', '二', '三', '四', '五', '六', '日'];
+const WEEK_NAMES = ['', '周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+let deviceState = { isoWday: 0, mday: 0, ip: '' };
+let cachedRules = [];
+
+// --- WMO Weather Code -> Chinese Label ---
+function wmoLabel(code) {
+  if (code === 0) return '晴';
+  if (code === 1 || code === 2) return '多云';
+  if (code === 3) return '阴';
+  if (code === 45 || code === 48) return '雾';
+  if ((code >= 51 && code <= 57) || code === 80) return '小雨';
+  if ((code >= 61 && code <= 67) || code === 81 || code === 82) return '雨';
+  if ((code >= 71 && code <= 77) || code === 85 || code === 86) return '雪';
+  if (code >= 95) return '雷雨';
+  return '多云';
+}
+
+function batStatusCn(s) {
+  if (s === 'Charging') return '充电中';
+  if (s === 'Full') return '已充满';
+  if (s === 'Discharging') return '电池供电';
+  return s || '未知';
+}
+
+// --- Tabs ---
+const tabs = {
+  sched: { btn: document.querySelector('#tab-sched'), panel: document.querySelector('#panel-sched') },
+  cast: { btn: document.querySelector('#tab-cast'), panel: document.querySelector('#panel-cast') },
+  device: { btn: document.querySelector('#tab-device'), panel: document.querySelector('#panel-device') },
+};
+
+function switchTab(name) {
+  Object.entries(tabs).forEach(([k, obj]) => {
+    const active = k === name;
+    obj.btn.classList.toggle('active', active);
+    obj.btn.setAttribute('aria-selected', String(active));
+    obj.panel.classList.toggle('hidden', !active);
+  });
+  if (name === 'sched') loadRules();
+  if (name === 'device') { loadStatus(); loadAutomation(); }
+}
+
+Object.entries(tabs).forEach(([k, obj]) => {
+  obj.btn.addEventListener('click', () => switchTab(k));
+});
+
+// --- Live Status Telemetry ---
+async function loadStatus(action = '') {
+  try {
+    const url = action
+      ? `/cgi-bin/status.cgi?action=${encodeURIComponent(action)}`
+      : `/cgi-bin/status.cgi?_t=${Date.now()}`;
+    const res = await fetch(url, { method: action ? 'POST' : 'GET', cache: 'no-store' });
+    const d = await res.json();
+    if (!d.ok) return d;
+
+    deviceState = { isoWday: d.isoWday || 0, mday: d.mday || 0, ip: d.ip || '' };
+
+    const pill = document.querySelector('#online-pill');
+    pill.textContent = d.uiRunning ? '运行中' : '已连接';
+    pill.classList.add('online');
+
+    document.querySelector('#hero-sub').textContent =
+      `${d.time || '--'}  ·  ${d.ssid || d.ip || 'Kobo N905B'}`;
+
+    document.querySelector('#m-bat').textContent = d.battery >= 0 ? `${d.battery}%` : '--';
+    document.querySelector('#m-weather').textContent =
+      d.weather && d.weather.valid ? `${d.weather.curTemp}° ${wmoLabel(d.weather.curCode)}` : '--';
+    document.querySelector('#m-gallery').textContent = `${d.galleryCount ?? 0} 张`;
+    document.querySelector('#m-rules').textContent = `${d.ruleCount ?? 0} 条`;
+
+    // Device detail tab
+    document.querySelector('#dev-uptime').textContent = `已运行 ${d.uptimeMin ?? 0} 分钟`;
+    document.querySelector('#d-time').textContent = d.time || '--';
+    document.querySelector('#d-net').textContent =
+      d.ip ? `${d.ssid ? d.ssid + ' · ' : ''}${d.ip}` : '离线';
+    document.querySelector('#d-bat').textContent =
+      d.battery >= 0 ? `${d.battery}% · ${batStatusCn(d.batteryStatus)}` : '--';
+
+    if (d.weather && d.weather.valid) {
+      document.querySelector('#d-wtoday').textContent =
+        `${d.weather.city || ''} ${wmoLabel(d.weather.curCode)} ${d.weather.curTemp}° (${d.weather.todayMin}°/${d.weather.todayMax}°) · ${d.weather.updated}`;
+      document.querySelector('#d-wtom').textContent =
+        `${wmoLabel(d.weather.tomCode)} ${d.weather.tomMin}° / ${d.weather.tomMax}°`;
+    } else {
+      document.querySelector('#d-wtoday').textContent = '未缓存';
+      document.querySelector('#d-wtom').textContent = '--';
+    }
+
+    document.querySelector('#d-svc').textContent =
+      `主控 ${d.uiRunning ? '正常' : '未运行'} · SSH ${d.sshRunning ? '开启' : '关闭'}`;
+    document.querySelector('#d-ssh').textContent = `ssh root@${d.ip || location.hostname}`;
+
+    if (cachedRules.length) renderRules(cachedRules);
+    return d;
+  } catch (e) {
+    document.querySelector('#online-pill').textContent = '离线';
+    document.querySelector('#online-pill').classList.remove('online');
+    return null;
+  }
+}
+
+// --- Recurring Schedule Rules (Multi-Select Weekly & Monthly) ---
+const typeWBtn = document.querySelector('#type-w');
+const typeMBtn = document.querySelector('#type-m');
+const pickerW = document.querySelector('#picker-w');
+const pickerM = document.querySelector('#picker-m');
+const weekGrid = document.querySelector('#week-grid');
+const monthGrid = document.querySelector('#month-grid');
+const selectedSummary = document.querySelector('#selected-summary');
+const schedTitle = document.querySelector('#sched-title');
+const schedAdd = document.querySelector('#sched-add');
+const schedStatus = document.querySelector('#sched-status');
+const schedList = document.querySelector('#sched-list');
+const ruleCountNote = document.querySelector('#rule-count-note');
+
+let schedType = 'W';
+const selectedWeeks = new Set([5]);  // default: Friday
+const selectedMonths = new Set([10]); // default: 10th
+
+// Build 7 weekday multi-select chips
+for (let i = 1; i <= 7; i++) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'day-chip';
+  btn.dataset.val = String(i);
+  btn.textContent = WEEK_CHARS[i];
+  btn.addEventListener('click', () => {
+    if (selectedWeeks.has(i)) selectedWeeks.delete(i);
+    else selectedWeeks.add(i);
+    syncSelectionUI();
+  });
+  weekGrid.appendChild(btn);
+}
+
+// Build 1..31 monthly multi-select chips
+for (let d = 1; d <= 31; d++) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'day-chip';
+  btn.dataset.val = String(d);
+  btn.textContent = String(d);
+  btn.addEventListener('click', () => {
+    if (selectedMonths.has(d)) selectedMonths.delete(d);
+    else selectedMonths.add(d);
+    syncSelectionUI();
+  });
+  monthGrid.appendChild(btn);
+}
+
+// Weekly presets
+document.querySelectorAll('#picker-w .preset-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const p = btn.dataset.preset;
+    selectedWeeks.clear();
+    if (p === 'workday') [1, 2, 3, 4, 5].forEach(v => selectedWeeks.add(v));
+    else if (p === 'weekend') [6, 7].forEach(v => selectedWeeks.add(v));
+    else if (p === 'everyday') [1, 2, 3, 4, 5, 6, 7].forEach(v => selectedWeeks.add(v));
+    syncSelectionUI();
+  });
+});
+
+document.querySelector('#month-clear').addEventListener('click', () => {
+  selectedMonths.clear();
+  syncSelectionUI();
+});
+
+function formatDaysLabel(type, values) {
+  const arr = [...values].sort((a, b) => a - b);
+  if (arr.length === 0) return '未选择日期';
+  if (type === 'W') {
+    const key = arr.join(',');
+    if (key === '1,2,3,4,5,6,7') return '每天';
+    if (key === '1,2,3,4,5') return '工作日（周一至周五）';
+    if (key === '6,7') return '周末（周六、周日）';
+    if (arr.length === 1) return '每' + WEEK_NAMES[arr[0]];
+    return '每周' + arr.map(v => WEEK_CHARS[v]).join('、');
+  }
+  if (arr.length === 1) return `每月 ${arr[0]} 日`;
+  return `每月 ${arr.join('、')} 日`;
+}
+
+function formatBadgeShort(type, values) {
+  const arr = [...values].sort((a, b) => a - b);
+  if (type === 'W') {
+    const key = arr.join(',');
+    if (key === '1,2,3,4,5,6,7') return '每天';
+    if (key === '1,2,3,4,5') return '工作日';
+    if (key === '6,7') return '周末';
+    if (arr.length === 1) return '每' + WEEK_NAMES[arr[0]];
+    return '每周' + arr.map(v => WEEK_CHARS[v]).join('、');
+  }
+  return `每月${arr.join('、')}日`;
+}
+
+function syncSelectionUI() {
+  weekGrid.querySelectorAll('.day-chip').forEach(btn => {
+    btn.classList.toggle('selected', selectedWeeks.has(Number(btn.dataset.val)));
+  });
+  monthGrid.querySelectorAll('.day-chip').forEach(btn => {
+    btn.classList.toggle('selected', selectedMonths.has(Number(btn.dataset.val)));
+  });
+  const activeSet = schedType === 'W' ? selectedWeeks : selectedMonths;
+  selectedSummary.textContent = '已选：' + formatDaysLabel(schedType, activeSet);
+}
+
+typeWBtn.addEventListener('click', () => {
+  schedType = 'W';
+  typeWBtn.classList.add('active');
+  typeMBtn.classList.remove('active');
+  pickerW.classList.remove('hidden');
+  pickerM.classList.add('hidden');
+  syncSelectionUI();
+});
+
+typeMBtn.addEventListener('click', () => {
+  schedType = 'M';
+  typeMBtn.classList.add('active');
+  typeWBtn.classList.remove('active');
+  pickerM.classList.remove('hidden');
+  pickerW.classList.add('hidden');
+  syncSelectionUI();
+});
+
+syncSelectionUI();
+
+function getRuleValues(rule) {
+  if (Array.isArray(rule.values) && rule.values.length) return rule.values.map(Number);
+  if (typeof rule.value === 'string') return rule.value.split(',').map(Number).filter(Boolean);
+  if (typeof rule.value === 'number') return [rule.value];
+  return [];
+}
+
+function isRuleActiveToday(rule) {
+  const vals = getRuleValues(rule);
+  if (rule.type === 'W' && deviceState.isoWday) return vals.includes(deviceState.isoWday);
+  if (rule.type === 'M' && deviceState.mday) return vals.includes(deviceState.mday);
+  return false;
+}
+
+function renderRules(rules) {
+  cachedRules = rules || [];
+  schedList.innerHTML = '';
+  document.querySelector('#m-rules').textContent = `${cachedRules.length} 条`;
+  ruleCountNote.textContent = cachedRules.length ? `共 ${cachedRules.length} 条` : '';
+
+  if (cachedRules.length === 0) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = '暂无重复事项规则，可在上方多选星期或日期添加。';
+    schedList.appendChild(li);
+    return;
+  }
+
+  const sorted = [...cachedRules].sort((a, b) => {
+    const ta = isRuleActiveToday(a) ? 0 : 1;
+    const tb = isRuleActiveToday(b) ? 0 : 1;
+    if (ta !== tb) return ta - tb;
+    if (a.type !== b.type) return a.type === 'W' ? -1 : 1;
+    return (getRuleValues(a)[0] || 0) - (getRuleValues(b)[0] || 0);
+  });
+
+  for (const r of sorted) {
+    const vals = getRuleValues(r);
+    const activeToday = isRuleActiveToday(r);
+
+    const li = document.createElement('li');
+    li.className = 'rule-item' + (activeToday ? ' today' : '');
+
+    const main = document.createElement('div');
+    main.className = 'rule-main';
+
+    const tags = document.createElement('div');
+    tags.className = 'rule-tags';
+
+    const badge = document.createElement('span');
+    badge.className = 'badge' + (r.type === 'M' ? ' monthly' : '');
+    badge.textContent = formatBadgeShort(r.type, vals);
+    tags.appendChild(badge);
+
+    if (activeToday) {
+      const t = document.createElement('span');
+      t.className = 'badge today-tag';
+      t.textContent = '今日生效';
+      tags.appendChild(t);
+    }
+
+    const title = document.createElement('span');
+    title.className = 'rule-title';
+    title.textContent = r.title;
+
+    main.appendChild(tags);
+    main.appendChild(title);
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'del-btn';
+    del.textContent = '删除';
+    del.addEventListener('click', () => deleteRule(r.id));
+
+    li.appendChild(main);
+    li.appendChild(del);
+    schedList.appendChild(li);
+  }
+}
+
+async function loadRules() {
+  try {
+    const res = await fetch(`/cgi-bin/schedule.cgi?action=list&_t=${Date.now()}`, { cache: 'no-store' });
+    const data = await res.json();
+    if (data.ok) renderRules(data.rules);
+  } catch (e) {
+    schedStatus.textContent = '加载失败：' + e.message;
+  }
+}
+
+async function addRule() {
+  const activeSet = schedType === 'W' ? selectedWeeks : selectedMonths;
+  const vals = [...activeSet].sort((a, b) => a - b);
+  const title = schedTitle.value.trim();
+
+  if (vals.length === 0) {
+    schedStatus.textContent = '请至少选择一个重复日期。';
+    return;
+  }
+  if (!title) {
+    schedStatus.textContent = '请先输入事项内容。';
+    schedTitle.focus();
+    return;
+  }
+
+  schedAdd.disabled = true;
+  schedStatus.textContent = '正在保存并同步至 Kobo…';
+  try {
+    const url = `/cgi-bin/schedule.cgi?action=add&type=${schedType}&value=${encodeURIComponent(vals.join(','))}`;
+    const res = await fetch(url, { method: 'POST', body: title });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '保存失败');
+    schedTitle.value = '';
+    renderRules(data.rules);
+    schedStatus.textContent = '已保存并实时同步到 Kobo 屏幕。';
+  } catch (e) {
+    schedStatus.textContent = '添加失败：' + e.message;
+  } finally {
+    schedAdd.disabled = false;
+  }
+}
+
+async function deleteRule(id) {
+  schedStatus.textContent = '正在删除…';
+  try {
+    const res = await fetch('/cgi-bin/schedule.cgi?action=delete&id=' + encodeURIComponent(id), { method: 'POST' });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '删除失败');
+    renderRules(data.rules);
+    schedStatus.textContent = '已删除并同步到 Kobo。';
+  } catch (e) {
+    schedStatus.textContent = '删除失败：' + e.message;
+  }
+}
+
+schedAdd.addEventListener('click', addRule);
+schedTitle.addEventListener('keydown', e => {
+  if (e.key === 'Enter') addRule();
+});
+
+// --- Photo Cast ---
+const picker = document.querySelector('#image');
+const canvas = document.querySelector('#preview');
+const canvasEmpty = document.querySelector('#canvas-empty');
+const ctx = canvas.getContext('2d', { willReadFrequently: true });
+const send = document.querySelector('#send');
+const rotateBtn = document.querySelector('#rotate');
+const statusEl = document.querySelector('#status');
+const cover = document.querySelector('#cover');
+const dither = document.querySelector('#dither');
+let image = null;
+let angle = 0;
+
+function formatLocalTimestamp() {
+  const d = new Date();
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}_${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function drawPreview() {
+  if (!image) return;
+  ctx.fillStyle = 'white';
+  ctx.fillRect(0, 0, W, H);
+  const swapped = (angle % 180) !== 0;
+  const srcW = swapped ? image.naturalHeight : image.naturalWidth;
+  const srcH = swapped ? image.naturalWidth : image.naturalHeight;
+  const scale = cover.checked ? Math.max(W / srcW, H / srcH) : Math.min(W / srcW, H / srcH);
+  const drawW = image.naturalWidth * scale;
+  const drawH = image.naturalHeight * scale;
+
+  ctx.save();
+  ctx.translate(W / 2, H / 2);
+  ctx.rotate((angle * Math.PI) / 180);
+  ctx.drawImage(image, -drawW / 2, -drawH / 2, drawW, drawH);
+  ctx.restore();
+}
+
+picker.addEventListener('change', () => {
+  const file = picker.files[0];
+  if (!file) return;
+  angle = 0;
+  image = new Image();
+  image.onload = () => {
+    canvasEmpty.classList.add('hidden');
+    drawPreview();
+    send.disabled = false;
+    rotateBtn.disabled = false;
+    statusEl.textContent = '预览已就绪，点击“立即投屏”发送。';
+    URL.revokeObjectURL(image.src);
+  };
+  image.onerror = () => { statusEl.textContent = '无法读取这张图片。'; };
+  image.src = URL.createObjectURL(file);
+});
+
+rotateBtn.addEventListener('click', () => {
+  if (!image) return;
+  angle = (angle + 90) % 360;
+  drawPreview();
+});
+
+cover.addEventListener('change', drawPreview);
+
+function rgb565() {
+  const pixels = ctx.getImageData(0, 0, W, H).data;
+  const gray = new Float32Array(W * H);
+  for (let p = 0, i = 0; p < pixels.length; p += 4, i++) {
+    gray[i] = 0.299 * pixels[p] + 0.587 * pixels[p + 1] + 0.114 * pixels[p + 2];
+  }
+  if (dither && dither.checked) {
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const idx = y * W + x;
+        const oldVal = Math.max(0, Math.min(255, gray[idx]));
+        const newVal = Math.round(oldVal / 17) * 17;
+        gray[idx] = newVal;
+        const err = oldVal - newVal;
+        if (x + 1 < W) gray[idx + 1] += err * (7 / 16);
+        if (y + 1 < H) {
+          if (x > 0) gray[idx + W - 1] += err * (3 / 16);
+          gray[idx + W] += err * (5 / 16);
+          if (x + 1 < W) gray[idx + W + 1] += err * (1 / 16);
+        }
+      }
+    }
+  } else {
+    for (let i = 0; i < gray.length; i++) {
+      gray[i] = Math.round(Math.max(0, Math.min(255, gray[i])) / 17) * 17;
+    }
+  }
+  const result = new Uint8Array(W * H * 2);
+  for (let i = 0, o = 0; i < gray.length; i++, o += 2) {
+    const y = gray[i] | 0;
+    const value = ((y >> 3) << 11) | ((y >> 2) << 5) | (y >> 3);
+    result[o] = value & 255;
+    result[o + 1] = value >> 8;
+  }
+  return result;
+}
+
+send.addEventListener('click', async () => {
+  if (!image) return;
+  send.disabled = true;
+  statusEl.textContent = '正在发送到 Kobo…';
+  try {
+    const saveParam = document.querySelector('#save').checked ? 'save=1&' : '';
+    const query = `?${saveParam}ts=${encodeURIComponent(formatLocalTimestamp())}`;
+    const response = await fetch('/cgi-bin/display.cgi' + query, { method: 'POST', body: rgb565() });
+    if (!response.ok) throw new Error(await response.text());
+    const result = await response.json();
+    statusEl.textContent = result.saved
+      ? '已投屏，并已存入 Kobo 图库。'
+      : '已临时投屏（在 Kobo 屏幕上轻触可收藏或设锁屏）。';
+    loadStatus();
+  } catch (error) {
+    statusEl.textContent = '发送失败：' + error.message;
+  } finally {
+    send.disabled = false;
+  }
+});
+
+// --- Device Quick Actions ---
+const devFeedback = document.querySelector('#device-feedback');
+
+document.querySelector('#btn-weather').addEventListener('click', async () => {
+  devFeedback.textContent = '正在拉取最新天气…';
+  const d = await loadStatus('weather');
+  if (d && d.weather && d.weather.valid) {
+    devFeedback.textContent = `天气已更新：${d.weather.city || ''} ${wmoLabel(d.weather.curCode)} ${d.weather.curTemp}°`;
+  } else {
+    devFeedback.textContent = '天气更新失败，请检查 Kobo 外网连接。';
+  }
+});
+
+document.querySelector('#btn-synctime').addEventListener('click', async () => {
+  devFeedback.textContent = '正在同步手机时间…';
+  try {
+    const res = await fetch('/cgi-bin/time.cgi?ts=' + encodeURIComponent(formatLocalTimestamp()), { method: 'POST' });
+    const data = await res.json();
+    if (!data.ok) throw new Error(data.error || '同步失败');
+    devFeedback.textContent = '已同步时间：' + data.synced;
+    loadStatus();
+  } catch (e) {
+    devFeedback.textContent = '时间同步失败：' + e.message;
+  }
+});
+
+document.querySelector('#btn-wake').addEventListener('click', async () => {
+  devFeedback.textContent = '正在唤醒 Kobo 主桌面…';
+  try {
+    const res = await fetch('/cgi-bin/gallery.cgi', { method: 'POST' });
+    const data = await res.json();
+    if (!res.ok || !data.ok) throw new Error(data.error || '启动失败');
+    devFeedback.textContent = '已唤醒 Kobo 主桌面。';
+    loadStatus();
+  } catch (e) {
+    devFeedback.textContent = '唤醒失败：' + e.message;
+  }
+});
+
+document.querySelector('#btn-refresh').addEventListener('click', async () => {
+  devFeedback.textContent = '正在刷新状态…';
+  await loadStatus();
+  devFeedback.textContent = '状态已刷新。';
+});
+
+document.querySelector('#btn-copy-ssh').addEventListener('click', async () => {
+  const txt = document.querySelector('#d-ssh').textContent;
+  try {
+    await navigator.clipboard.writeText(txt);
+    devFeedback.textContent = '已复制：' + txt;
+  } catch {
+    devFeedback.textContent = '请手动复制：' + txt;
+  }
+});
+
+// Initial load
+loadStatus().then(() => { loadRules(); });

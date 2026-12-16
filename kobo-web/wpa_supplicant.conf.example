@@ -1,0 +1,18 @@
+ctrl_interface=/var/run/wpa_supplicant
+ap_scan=1
+
+# 优先级 10（最高）：iPhone 个人热点（外出/无路由器弱网环境自动优先连入）
+network={
+    ssid="你的iPhone热点名称"
+    psk="你的iPhone热点密码"
+    key_mgmt=WPA-PSK
+    priority=10
+}
+
+# 优先级 5（日常）：家庭/办公室路由器 Wi-Fi
+network={
+    ssid="你的家里WiFi名称"
+    psk="你的家里WiFi密码"
+    key_mgmt=WPA-PSK
+    priority=5
+}
