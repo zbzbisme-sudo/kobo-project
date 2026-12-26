@@ -49,10 +49,14 @@
 #define SCHEDULE_FILE BASE_DIR "/schedule.tsv"
 #define STUDY_LOG_FILE BASE_DIR "/study_log.tsv"
 #define IPHONE_CAL_FILE BASE_DIR "/iphone_calendar.txt"
+#define TASKS_FILE BASE_DIR "/tasks.tsv"
+#define SUBTASKS_FILE BASE_DIR "/subtasks.tsv"
 #define LOCK_FLAG_FILE "/tmp/kobo-locked"
 #define REQ_LOCK_FLAG_FILE "/tmp/kobo-req-lock"
 #define WEATHER_TMP_FILE "/tmp/kobo-weather.cache"
 #define WEATHER_PERSIST_FILE BASE_DIR "/weather.cache"
+#define QUOTA_TMP_FILE "/tmp/kobo-quota.cache"
+#define QUOTA_PERSIST_FILE BASE_DIR "/quota.cache"
 #define CAST_TMP_FILE "/tmp/kobo-web-upload.raw"
 #define CAST_SAVED_FLAG "/tmp/kobo-cast-saved.flag"
 #define PID_FILE "/tmp/kobo-gallery.pid"
@@ -87,7 +91,8 @@ enum {
     STATE_LOCK         = 5,
     STATE_WEATHER      = 6,
     STATE_STUDY_PROMPT = 7,
-    STATE_DAY_AGENDA   = 8
+    STATE_DAY_AGENDA   = 8,
+    STATE_TRACKER      = 9
 };
 
 enum {
@@ -144,6 +149,19 @@ typedef struct {
 
 static WeatherData weather;
 
+// Cached Antigravity quota data (synced every 10 min via kobo-sync.sh from Sony Xperia bridge)
+typedef struct {
+    int valid;
+    long updated_ts;
+    int h5_pct;
+    int wk_pct;
+    long h5_reset_ts;
+    long wk_reset_ts;
+    char label[64];
+} QuotaData;
+
+static QuotaData agy_quota;
+
 // Recurring weekly/monthly schedule rules (managed via Web UI /cgi-bin/schedule.cgi)
 // Uses 32-bit bitmask: bit d = (1u << d) for d in 1..7 (W: Mon..Sun) or 1..31 (M: day of month)
 #define MAX_SCHED_RULES 64
@@ -169,6 +187,7 @@ typedef struct {
 static char iphone_cal_date[16] = "";
 static IPhoneEvent iphone_cal_events[MAX_IPHONE_EVENTS];
 static int iphone_cal_count = 0;
+static int iphone_cal_sorted = 0;
 
 // Interactive calendar view month & tapped day agenda popup
 static int cal_view_year = 0;
@@ -187,6 +206,33 @@ static StudyEntry study_entries[MAX_STUDY_ENTRIES];
 static int study_entry_count = 0;
 static int study_draft_hh = 12;      // default 6.0h
 static int study_prompt_forced = 0;  // 1 = mandatory 20:00+ check-in, 0 = manual edit
+
+// Progress Tracker (swipe-switchable screen, managed via Web UI /cgi-bin/tracker.cgi)
+#define MAX_TRACKER_TASKS 32
+#define MAX_TRACKER_SUBS 512
+#define TRACKER_VISIBLE_ROWS 8
+#define TRACKER_LIST_Y 222
+#define TRACKER_ROW_H 68
+typedef struct {
+    char id[48];
+    char name[96];
+} TrackerTask;
+
+typedef struct {
+    char id[48];
+    char task_id[48];
+    int done;
+    int weight; // 1, 2, or 3
+    char title[128];
+} TrackerSub;
+
+static TrackerTask tracker_tasks[MAX_TRACKER_TASKS];
+static int tracker_task_count = 0;
+static TrackerSub tracker_subs[MAX_TRACKER_SUBS];
+static int tracker_sub_count = 0;
+static int tracker_task_idx = 0;
+static int tracker_scroll = 0;
+static int tracker_du_count = 0;
 
 // Automation settings (iPhone LAN presence unlock + Scheduled lock/unlock)
 typedef struct {
@@ -322,6 +368,62 @@ static void draw_circle_ring(int cx, int cy, int r, int thick, unsigned short c)
             if (d2 <= ro2 && d2 >= ri2) {
                 pixel(cx + dx, cy + dy, c);
             }
+        }
+    }
+}
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+// Minimalist clockwise circular progress ring starting at 12 o'clock
+static void draw_progress_ring(int cx, int cy, int r, int thick, int pct) {
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    int ro2 = r * r;
+    int ri = r - thick;
+    if (ri < 0) ri = 0;
+    int ri2 = ri * ri;
+    double sweep = (double)pct * (2.0 * M_PI / 100.0);
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            int d2 = dx * dx + dy * dy;
+            if (d2 <= ro2 && d2 >= ri2) {
+                double ang = atan2((double)dx, (double)(-dy));
+                if (ang < 0.0) ang += 2.0 * M_PI;
+                unsigned short col = (pct >= 100 || (pct > 0 && ang <= sweep)) ? COL_BLACK : COL_GRAY_LIGHT;
+                pixel(cx + dx, cy + dy, col);
+            }
+        }
+    }
+}
+
+// Rotating countdown marker: inward-pointing triangle outside ring + contrasting tick across ring
+static void draw_ring_marker(int cx, int cy, int r, int thick, int ring_pct, double mark_pct) {
+    if (mark_pct < 0.0) mark_pct = 0.0;
+    if (mark_pct > 100.0) mark_pct = 100.0;
+    double ang = mark_pct * (2.0 * M_PI / 100.0);
+    double ux = sin(ang), uy = -cos(ang); // outward radial unit vector
+    double tx = cos(ang), ty = sin(ang);  // clockwise tangent unit vector
+
+    // Inward-pointing filled triangle on outer rim (tip at r+1, base at r+6)
+    for (int d = 0; d <= 5; d++) {
+        double dist = (double)(r + 1 + d);
+        double hw = (double)d * 0.8;
+        for (double s = -hw; s <= hw + 0.01; s += 0.5) {
+            int px = (int)lround((double)cx + ux * dist + tx * s);
+            int py = (int)lround((double)cy + uy * dist + ty * s);
+            pixel(px, py, COL_BLACK);
+        }
+    }
+
+    // Crisp 2px contrasting radial tick inside the ring band
+    unsigned short tick_col = (mark_pct <= (double)ring_pct) ? COL_WHITE : COL_BLACK;
+    for (int dist = r - thick + 1; dist <= r - 1; dist++) {
+        for (double s = -0.6; s <= 0.61; s += 0.6) {
+            int px = (int)lround((double)cx + ux * (double)dist + tx * s);
+            int py = (int)lround((double)cy + uy * (double)dist + ty * s);
+            pixel(px, py, tick_col);
         }
     }
 }
@@ -699,14 +801,28 @@ static void flush_region(int rx, int ry, int rw, int rh, int mode) {
                 meas.margins.bottom = 0;
                 FBInkOTFit fit;
                 memset(&fit, 0, sizeof(fit));
-                // Always measure at least once; auto-shrink oversized single-line text so it never wraps
-                do {
+
+                // Fast path: check target size first (1 call for most labels)
+                int ok = (fbink_print_ot(fbfd, c->text, &meas, &tcfg, &fit) >= 0);
+                if (ok && !(fit.computed_lines <= 1 && (int)fit.bbox.width <= c->w && !fit.truncated) && c->px > 24) {
+                    // Binary search largest fitting px in [24, c->px - 1] (<=5 calls)
+                    int lo = 24, hi = (int)c->px - 1, best = 24;
+                    while (lo <= hi) {
+                        int mid = (lo + hi) / 2;
+                        meas.size_px = (unsigned short)mid;
+                        memset(&fit, 0, sizeof(fit));
+                        if (fbink_print_ot(fbfd, c->text, &meas, &tcfg, &fit) >= 0 &&
+                            fit.computed_lines <= 1 && (int)fit.bbox.width <= c->w && !fit.truncated) {
+                            best = mid;
+                            lo = mid + 1;
+                        } else {
+                            hi = mid - 1;
+                        }
+                    }
+                    meas.size_px = (unsigned short)best;
                     memset(&fit, 0, sizeof(fit));
-                    if (fbink_print_ot(fbfd, c->text, &meas, &tcfg, &fit) < 0) break;
-                    if (fit.computed_lines <= 1 && (int)fit.bbox.width <= c->w) break;
-                    if (meas.size_px <= 24) break;
-                    meas.size_px -= 2;
-                } while (1);
+                    fbink_print_ot(fbfd, c->text, &meas, &tcfg, &fit);
+                }
                 ot.size_px = meas.size_px;
                 if (fit.bbox.width > 0 || fit.bbox.height > 0) {
                     if (c->vcenter && fit.bbox.height > 0) {
@@ -858,6 +974,44 @@ static void load_weather_cache(void) {
     }
 }
 
+static void load_quota_cache(void) {
+    FILE *f = fopen(QUOTA_TMP_FILE, "r");
+    if (!f) f = fopen(QUOTA_PERSIST_FILE, "r");
+    if (!f) return;
+
+    QuotaData q;
+    memset(&q, 0, sizeof(q));
+    q.h5_pct = -1;
+    q.wk_pct = -1;
+    char line[160];
+    while (fgets(line, sizeof(line), f)) {
+        line[strcspn(line, "\r\n")] = '\0';
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        const char *k = line;
+        const char *v = eq + 1;
+        if (!strcmp(k, "VALID")) q.valid = atoi(v);
+        else if (!strcmp(k, "UPDATED_TS")) q.updated_ts = atol(v);
+        else if (!strcmp(k, "H5_PCT")) q.h5_pct = atoi(v);
+        else if (!strcmp(k, "WK_PCT")) q.wk_pct = atoi(v);
+        else if (!strcmp(k, "H5_RESET_TS")) q.h5_reset_ts = atol(v);
+        else if (!strcmp(k, "WK_RESET_TS")) q.wk_reset_ts = atol(v);
+        else if (!strcmp(k, "LABEL")) snprintf(q.label, sizeof(q.label), "%s", v);
+    }
+    fclose(f);
+    if (q.valid && q.label[0] == '\0') {
+        if (q.h5_pct >= 0 && q.wk_pct >= 0) {
+            snprintf(q.label, sizeof(q.label), "AGY 5h %d%% · 周 %d%%", q.h5_pct, q.wk_pct);
+        } else if (q.h5_pct >= 0) {
+            snprintf(q.label, sizeof(q.label), "AGY 5h %d%%", q.h5_pct);
+        } else if (q.wk_pct >= 0) {
+            snprintf(q.label, sizeof(q.label), "AGY 周 %d%%", q.wk_pct);
+        }
+    }
+    agy_quota = q;
+}
+
 static void load_schedule_rules(void) {
     sched_count = 0;
     FILE *f = fopen(SCHEDULE_FILE, "r");
@@ -908,8 +1062,10 @@ static long gregorian_to_jdn(int y, int m, int d);
 static void load_iphone_calendar(void) {
     iphone_cal_date[0] = '\0';
     iphone_cal_count = 0;
+    iphone_cal_sorted = 1;
+    long prev_jdn = -1;
     FILE *f = fopen(IPHONE_CAL_FILE, "r");
-    if (!f) return;
+    if (!f) { iphone_cal_sorted = 0; return; }
     char line[160];
     while (fgets(line, sizeof(line), f)) {
         line[strcspn(line, "\r\n")] = '\0';
@@ -929,15 +1085,148 @@ static void load_iphone_calendar(void) {
                 ev->has_date = 1;
                 ev->year = ey; ev->mon = em; ev->mday = ed;
                 ev->jdn = gregorian_to_jdn(ey, em, ed);
+                if (prev_jdn > ev->jdn) iphone_cal_sorted = 0;
+                prev_jdn = ev->jdn;
                 ev->hour = eh; ev->min = emn;
                 snprintf(ev->title, sizeof(ev->title), "%s", p + nchars);
             } else {
                 ev->has_date = 0;
+                iphone_cal_sorted = 0;
                 snprintf(ev->title, sizeof(ev->title), "%s", p);
             }
         }
     }
     fclose(f);
+}
+
+// Lower-bound binary search for target_jdn when events are dated & sorted; returns -1 to signal fallback scan
+static int find_cal_jdn_start(long target_jdn) {
+    if (!iphone_cal_sorted || iphone_cal_count == 0) return -1;
+    int lo = 0, hi = iphone_cal_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (iphone_cal_events[mid].jdn < target_jdn) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
+static void load_tracker_data(void) {
+    tracker_task_count = 0;
+    tracker_sub_count = 0;
+
+    FILE *ft = fopen(TASKS_FILE, "r");
+    if (ft) {
+        char line[256];
+        while (fgets(line, sizeof(line), ft) && tracker_task_count < MAX_TRACKER_TASKS) {
+            line[strcspn(line, "\r\n")] = '\0';
+            if (!line[0]) continue;
+            char *tab = strchr(line, '\t');
+            if (!tab) continue;
+            *tab = '\0';
+            const char *id = line;
+            const char *name = tab + 1;
+            if (!id[0] || !name[0]) continue;
+            TrackerTask *t = &tracker_tasks[tracker_task_count++];
+            snprintf(t->id, sizeof(t->id), "%s", id);
+            snprintf(t->name, sizeof(t->name), "%s", name);
+        }
+        fclose(ft);
+    }
+
+    FILE *fs = fopen(SUBTASKS_FILE, "r");
+    if (fs) {
+        char line[320];
+        while (fgets(line, sizeof(line), fs) && tracker_sub_count < MAX_TRACKER_SUBS) {
+            line[strcspn(line, "\r\n")] = '\0';
+            if (!line[0]) continue;
+            char *p1 = strchr(line, '\t');
+            if (!p1) continue;
+            char *p2 = strchr(p1 + 1, '\t');
+            if (!p2) continue;
+            char *p3 = strchr(p2 + 1, '\t');
+            if (!p3) continue;
+            char *p4 = strchr(p3 + 1, '\t');
+            if (!p4) continue;
+            *p1 = '\0'; *p2 = '\0'; *p3 = '\0'; *p4 = '\0';
+            const char *sid = line;
+            const char *tid = p1 + 1;
+            int done = atoi(p2 + 1) ? 1 : 0;
+            int weight = atoi(p3 + 1);
+            if (weight < 1) weight = 1;
+            if (weight > 3) weight = 3;
+            const char *title = p4 + 1;
+            if (!sid[0] || !tid[0] || !title[0]) continue;
+            TrackerSub *s = &tracker_subs[tracker_sub_count++];
+            snprintf(s->id, sizeof(s->id), "%s", sid);
+            snprintf(s->task_id, sizeof(s->task_id), "%s", tid);
+            s->done = done;
+            s->weight = weight;
+            snprintf(s->title, sizeof(s->title), "%s", title);
+        }
+        fclose(fs);
+    }
+
+    if (tracker_task_count == 0) {
+        tracker_task_idx = 0;
+        tracker_scroll = 0;
+    } else if (tracker_task_idx >= tracker_task_count) {
+        tracker_task_idx = tracker_task_count - 1;
+    } else if (tracker_task_idx < 0) {
+        tracker_task_idx = 0;
+    }
+}
+
+static void save_tracker_subtasks(void) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", SUBTASKS_FILE);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    for (int i = 0; i < tracker_sub_count; i++) {
+        const TrackerSub *s = &tracker_subs[i];
+        fprintf(f, "%s\t%s\t%d\t%d\t%s\n", s->id, s->task_id, s->done ? 1 : 0, s->weight, s->title);
+    }
+    fclose(f);
+    rename(tmp, SUBTASKS_FILE);
+}
+
+static int get_task_subindices(int task_idx, int *out, int max_n) {
+    if (task_idx < 0 || task_idx >= tracker_task_count) return 0;
+    const char *tid = tracker_tasks[task_idx].id;
+    int n = 0;
+    for (int i = 0; i < tracker_sub_count && n < max_n; i++) {
+        if (strcmp(tracker_subs[i].task_id, tid) == 0) {
+            out[n++] = i;
+        }
+    }
+    return n;
+}
+
+static void tracker_autoscroll_to_first_undone(void) {
+    int idxs[MAX_TRACKER_SUBS];
+    int n = get_task_subindices(tracker_task_idx, idxs, MAX_TRACKER_SUBS);
+    if (n <= TRACKER_VISIBLE_ROWS) {
+        tracker_scroll = 0;
+        return;
+    }
+    int first_undone = 0;
+    int found = 0;
+    for (int i = 0; i < n; i++) {
+        if (!tracker_subs[idxs[i]].done) {
+            first_undone = i;
+            found = 1;
+            break;
+        }
+    }
+    if (!found) {
+        tracker_scroll = n - TRACKER_VISIBLE_ROWS;
+        return;
+    }
+    int target = first_undone - 1;
+    if (target < 0) target = 0;
+    int max_scroll = n - TRACKER_VISIBLE_ROWS;
+    if (target > max_scroll) target = max_scroll;
+    tracker_scroll = target;
 }
 
 static void load_study_log(void) {
@@ -1041,12 +1330,39 @@ static void fmt_hh(int hh, char *buf, size_t sz) {
     else snprintf(buf, sz, "%d.5", hh / 2);
 }
 
+static void spawn_async(const char *const argv[]) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, 0);
+            dup2(devnull, 1);
+            dup2(devnull, 2);
+            if (devnull > 2) close(devnull);
+        }
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+}
+
 static void spawn_bg_sync(const char *args) {
     if (access(SYNC_SCRIPT, R_OK) != 0) return;
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd), "/bin/sh %s %s >/dev/null 2>&1 &", SYNC_SCRIPT, args);
-    int rc = system(cmd);
-    (void)rc;
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%s", args ? args : "auto");
+    const char *argv[6];
+    int argc = 0;
+    argv[argc++] = "/bin/sh";
+    argv[argc++] = SYNC_SCRIPT;
+    char *p = buf;
+    while (*p && argc < 5) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && *p != ' ' && *p != '\t') p++;
+        if (*p) *p++ = '\0';
+    }
+    argv[argc] = NULL;
+    spawn_async(argv);
 }
 
 static int parse_hhmm(const char *s, int fallback) {
@@ -1099,11 +1415,8 @@ static int is_in_sleep_window(int cur_hm) {
 
 static void spawn_presence_probe(const char *mode) {
     if (access(PRESENCE_SCRIPT, R_OK) != 0) return;
-    char cmd[256];
-    snprintf(cmd, sizeof(cmd), "/bin/sh %s %s %s >/dev/null 2>&1 &",
-             PRESENCE_SCRIPT, mode, auto_cfg.iphone_ip);
-    int rc = system(cmd);
-    (void)rc;
+    const char *argv[] = {"/bin/sh", PRESENCE_SCRIPT, mode, auto_cfg.iphone_ip, NULL};
+    spawn_async(argv);
 }
 
 static long kobo_tz_offset_sec = 0;
@@ -1252,23 +1565,20 @@ static int load_raw_file(const char *path) {
     if (!path || !path[0]) return 0;
     int in = open(path, O_RDONLY);
     if (in < 0) return 0;
-    unsigned short *tmp_buf = malloc(BYTES);
-    if (!tmp_buf) { close(in); return 0; }
+    struct stat st;
+    if (fstat(in, &st) != 0 || st.st_size != BYTES) {
+        close(in);
+        return 0;
+    }
     ssize_t total = 0;
-    char *ptr = (char *)tmp_buf;
+    char *ptr = (char *)frame;
     while (total < BYTES) {
         ssize_t n = read(in, ptr + total, BYTES - total);
         if (n <= 0) break;
         total += n;
     }
     close(in);
-    if (total == BYTES) {
-        memcpy(frame, tmp_buf, BYTES);
-        free(tmp_buf);
-        return 1;
-    }
-    free(tmp_buf);
-    return 0;
+    return (total == BYTES) ? 1 : 0;
 }
 
 static int has_raw_file(const char *path) {
@@ -1436,20 +1746,33 @@ static void compose_today_events(int year, int mon, int mday, int wday, int hour
     // 2. Today's iPhone Calendar events (hide if started >= 1 hour ago)
     char today_str[16];
     snprintf(today_str, sizeof(today_str), "%04d-%02d-%02d", year, mon, mday);
-    for (int i = 0; i < iphone_cal_count && n_match < 16; i++) {
-        IPhoneEvent *ev = &iphone_cal_events[i];
-        if (ev->has_date) {
-            if (ev->jdn == today_jdn) {
-                int ev_hm = ev->hour * 60 + ev->min;
-                if (now_hm - ev_hm >= 60) continue; // >1h past -> hide
-                snprintf(items[n_match], sizeof(items[0]), "%02d:%02d %s", ev->hour, ev->min, ev->title);
+    int bstart = find_cal_jdn_start(today_jdn);
+    if (bstart >= 0) {
+        for (int i = bstart; i < iphone_cal_count && n_match < 16; i++) {
+            IPhoneEvent *ev = &iphone_cal_events[i];
+            if (ev->jdn > today_jdn) break;
+            int ev_hm = ev->hour * 60 + ev->min;
+            if (now_hm - ev_hm >= 60) continue; // >1h past -> hide
+            snprintf(items[n_match], sizeof(items[0]), "%02d:%02d %s", ev->hour, ev->min, ev->title);
+            item_future[n_match] = 0;
+            n_match++;
+        }
+    } else {
+        for (int i = 0; i < iphone_cal_count && n_match < 16; i++) {
+            IPhoneEvent *ev = &iphone_cal_events[i];
+            if (ev->has_date) {
+                if (ev->jdn == today_jdn) {
+                    int ev_hm = ev->hour * 60 + ev->min;
+                    if (now_hm - ev_hm >= 60) continue; // >1h past -> hide
+                    snprintf(items[n_match], sizeof(items[0]), "%02d:%02d %s", ev->hour, ev->min, ev->title);
+                    item_future[n_match] = 0;
+                    n_match++;
+                }
+            } else if (strcmp(iphone_cal_date, today_str) == 0) {
+                snprintf(items[n_match], sizeof(items[0]), "%s", ev->title);
                 item_future[n_match] = 0;
                 n_match++;
             }
-        } else if (strcmp(iphone_cal_date, today_str) == 0) {
-            snprintf(items[n_match], sizeof(items[0]), "%s", ev->title);
-            item_future[n_match] = 0;
-            n_match++;
         }
     }
 
@@ -1469,13 +1792,24 @@ static void compose_today_events(int year, int mon, int mday, int wday, int hour
         else if (offset == 2) snprintf(prefix, sizeof(prefix), "后");
         else snprintf(prefix, sizeof(prefix), "%d/%d", fm, fd);
 
-        // Upcoming iPhone Calendar events on target_jdn
-        for (int i = 0; i < iphone_cal_count && n_match < 4; i++) {
-            IPhoneEvent *ev = &iphone_cal_events[i];
-            if (ev->has_date && ev->jdn == target_jdn) {
+        // Upcoming iPhone Calendar events on target_jdn (O(log N) when sorted)
+        int fstart = find_cal_jdn_start(target_jdn);
+        if (fstart >= 0) {
+            for (int i = fstart; i < iphone_cal_count && n_match < 4; i++) {
+                IPhoneEvent *ev = &iphone_cal_events[i];
+                if (ev->jdn > target_jdn) break;
                 snprintf(items[n_match], sizeof(items[0]), "%s %02d:%02d %s", prefix, ev->hour, ev->min, ev->title);
                 item_future[n_match] = 1;
                 n_match++;
+            }
+        } else {
+            for (int i = 0; i < iphone_cal_count && n_match < 4; i++) {
+                IPhoneEvent *ev = &iphone_cal_events[i];
+                if (ev->has_date && ev->jdn == target_jdn) {
+                    snprintf(items[n_match], sizeof(items[0]), "%s %02d:%02d %s", prefix, ev->hour, ev->min, ev->title);
+                    item_future[n_match] = 1;
+                    n_match++;
+                }
             }
         }
         // Upcoming recurring schedule rules on target_jdn
@@ -1538,15 +1872,15 @@ static void compose_study_card(int year, int mon, int mday, int wday) {
     int actual_hh = 0, expected_hh = 0, today_logged = 0, today_hh = 0;
     get_study_week_stats(year, mon, mday, wday, &actual_hh, &expected_hh, &today_logged, &today_hh);
 
-    queue_text_ex(394, 508, 176, 26, 20, "本周学习", ALIGN_CENTER, 1, 1, 50, 255);
+    queue_text_ex(394, 504, 176, 24, 19, "本周学习", ALIGN_CENTER, 1, 1, 50, 255);
 
     char act_s[16], prog_s[32];
     fmt_hh(actual_hh, act_s, sizeof(act_s));
     snprintf(prog_s, sizeof(prog_s), "%s / 35h", act_s);
-    queue_text_ex(394, 536, 176, 30, 23, prog_s, ALIGN_CENTER, 1, 1, 0, 255);
+    queue_text_ex(394, 529, 176, 28, 22, prog_s, ALIGN_CENTER, 1, 1, 0, 255);
 
     // Beautified progress bar (0..35h = 0..70 half-hours) with reference target marker
-    int bx = 402, by = 588, bw = 160, bh = 18;
+    int bx = 402, by = 574, bw = 160, bh = 16;
     draw_round_rect(bx, by, bw, bh, 6, 2, COL_BLACK);
     int inner_w = bw - 4;
     int fill_w = (actual_hh * inner_w) / 70;
@@ -1560,10 +1894,10 @@ static void compose_study_card(int year, int mon, int mday, int wday) {
     if (expected_hh > 0) {
         int rx = bx + 2 + (expected_hh * inner_w) / 70;
         if (rx > bx + bw - 3) rx = bx + bw - 3;
-        // Downward triangle pointer above bar (y=576..584)
-        for (int dy = 0; dy < 7; dy++) {
-            int half = 6 - dy;
-            fill_rect(rx - half, 577 + dy, half * 2 + 1, 1, COL_BLACK);
+        // Downward triangle pointer above bar (y=564..569)
+        for (int dy = 0; dy < 6; dy++) {
+            int half = 5 - dy;
+            fill_rect(rx - half, 564 + dy, half * 2 + 1, 1, COL_BLACK);
         }
         // Contrasting reference tick inside bar
         unsigned short tick_col = (rx <= bx + 2 + fill_w) ? COL_WHITE : COL_BLACK;
@@ -1572,41 +1906,65 @@ static void compose_study_card(int year, int mon, int mday, int wday) {
         char ref_s[24], exp_s[16];
         fmt_hh(expected_hh, exp_s, sizeof(exp_s));
         snprintf(ref_s, sizeof(ref_s), "应学 %sh", exp_s);
-        queue_text_ex(394, 610, 176, 20, 14, ref_s, ALIGN_CENTER, 1, 0, 95, 255);
+        queue_text_ex(394, 593, 176, 18, 14, ref_s, ALIGN_CENTER, 1, 0, 95, 255);
     } else {
-        queue_text_ex(394, 610, 176, 20, 14, "周目标 35h", ALIGN_CENTER, 1, 0, 95, 255);
+        queue_text_ex(394, 593, 176, 18, 14, "周目标 35h", ALIGN_CENTER, 1, 0, 95, 255);
     }
 
-    // Large status text zone (y=638..766)
+    // Compact status text zone (y=614..684)
     int diff_hh = actual_hh - expected_hh;
     if (expected_hh == 0 && actual_hh == 0) {
-        queue_text_ex(394, 650, 176, 44, 28, "新的一周", ALIGN_CENTER, 1, 1, 0, 255);
-        queue_text_ex(394, 698, 176, 44, 28, "加油！", ALIGN_CENTER, 1, 1, 55, 255);
+        queue_text_ex(394, 618, 176, 30, 24, "新的一周", ALIGN_CENTER, 1, 1, 0, 255);
+        queue_text_ex(394, 650, 176, 30, 24, "加油！", ALIGN_CENTER, 1, 1, 55, 255);
     } else if (diff_hh < 0) {
         char d_s[16], line2[32];
         fmt_hh(-diff_hh, d_s, sizeof(d_s));
         snprintf(line2, sizeof(line2), "%s 小时", d_s);
-        queue_text_ex(394, 646, 176, 38, 26, "又偷懒了", ALIGN_CENTER, 1, 1, 45, 255);
-        queue_text_ex(394, 688, 176, 62, 42, line2, ALIGN_CENTER, 1, 1, 0, 255);
+        queue_text_ex(394, 616, 176, 28, 22, "又偷懒了", ALIGN_CENTER, 1, 1, 45, 255);
+        queue_text_ex(394, 646, 176, 38, 30, line2, ALIGN_CENTER, 1, 1, 0, 255);
     } else if (diff_hh <= 6) {
         // 0 ~ 3.0 hours ahead
-        queue_text_ex(394, 652, 176, 62, 44, "辛苦啦！", ALIGN_CENTER, 1, 1, 0, 255);
-        if (diff_hh == 0) {
-            queue_text_ex(394, 722, 176, 26, 17, "刚好达标", ALIGN_CENTER, 1, 0, 85, 255);
-        } else {
-            char d_s[16], sub[32];
-            fmt_hh(diff_hh, d_s, sizeof(d_s));
-            snprintf(sub, sizeof(sub), "超前 +%sh", d_s);
-            queue_text_ex(394, 722, 176, 26, 17, sub, ALIGN_CENTER, 1, 0, 85, 255);
-        }
+        queue_text_ex(394, 622, 176, 54, 38, "辛苦啦！", ALIGN_CENTER, 1, 1, 0, 255);
     } else {
         // > 3.0 hours ahead
-        char d_s[16], sub[32];
-        fmt_hh(diff_hh, d_s, sizeof(d_s));
-        snprintf(sub, sizeof(sub), "超前 +%sh", d_s);
-        queue_text_ex(394, 646, 176, 68, 52, "优秀！", ALIGN_CENTER, 1, 1, 0, 255);
-        queue_text_ex(394, 722, 176, 26, 17, sub, ALIGN_CENTER, 1, 0, 85, 255);
+        queue_text_ex(394, 618, 176, 58, 44, "优秀！", ALIGN_CENTER, 1, 1, 0, 255);
     }
+
+    // Subtle hairline divider + Minimalist dual Antigravity quota rings (5h | 周)
+    fill_rect(404, 688, 156, 1, COL_GRAY_MID);
+    int pct_h5 = (agy_quota.valid && agy_quota.h5_pct >= 0) ? agy_quota.h5_pct : 0;
+    int pct_wk = (agy_quota.valid && agy_quota.wk_pct >= 0) ? agy_quota.wk_pct : 0;
+    draw_progress_ring(438, 722, 24, 5, pct_h5);
+    draw_progress_ring(526, 722, 24, 5, pct_wk);
+
+    // 5-hour cycle countdown triangle marker (5h = 18000s; rotates clockwise from 100% -> 0%)
+    if (agy_quota.valid && agy_quota.h5_reset_ts > 0) {
+        long rem_h5 = agy_quota.h5_reset_ts - (long)time(NULL);
+        if (rem_h5 < 0) rem_h5 = 0;
+        if (rem_h5 > 18000L) rem_h5 = 18000L;
+        double h5_time_pct = (double)rem_h5 * 100.0 / 18000.0;
+        draw_ring_marker(438, 722, 24, 5, pct_h5, h5_time_pct);
+    }
+
+    // Weekly cycle countdown triangle marker (7 days = 604800s; rotates clockwise from 100% -> 0%)
+    if (agy_quota.valid && agy_quota.wk_reset_ts > 0) {
+        long rem_s = agy_quota.wk_reset_ts - (long)time(NULL);
+        if (rem_s < 0) rem_s = 0;
+        if (rem_s > 604800L) rem_s = 604800L;
+        double wk_time_pct = (double)rem_s * 100.0 / 604800.0;
+        draw_ring_marker(526, 722, 24, 5, pct_wk, wk_time_pct);
+    }
+
+    char h5_s[12], wk_s[12];
+    if (agy_quota.valid && agy_quota.h5_pct >= 0) snprintf(h5_s, sizeof(h5_s), "%d%%", agy_quota.h5_pct);
+    else snprintf(h5_s, sizeof(h5_s), "--");
+    if (agy_quota.valid && agy_quota.wk_pct >= 0) snprintf(wk_s, sizeof(wk_s), "%d%%", agy_quota.wk_pct);
+    else snprintf(wk_s, sizeof(wk_s), "--");
+
+    queue_text_ex(419, 712, 38, 20, 15, h5_s, ALIGN_CENTER, 1, 1, 0, 255);
+    queue_text_ex(507, 712, 38, 20, 15, wk_s, ALIGN_CENTER, 1, 1, 0, 255);
+    queue_text_ex(410, 754, 56, 16, 13, "5h", ALIGN_CENTER, 1, 0, 85, 255);
+    queue_text_ex(498, 754, 56, 16, 13, "周", ALIGN_CENTER, 1, 0, 85, 255);
 }
 
 // --- Bottom-Left Interactive Monthly Calendar (x=24..360, y=490..780) ---
@@ -1716,10 +2074,16 @@ static void render_clock_tick(int force_full) {
     flush_region(0, 0, W, 262, REFRESH_PARTIAL_DU);
 }
 
-// Fast partial refresh when weather or schedule rules update in background (via SIGHUP)
+// Fast partial refresh when weather, quota, or schedule rules update in background (via SIGHUP)
 static void render_clock_data_refresh(void) {
     int year, mon, mday, wday, hour, min, sec;
     get_kobo_time(&year, &mon, &mday, &wday, &hour, &min, &sec);
+
+    // 0. Refresh bottom-right Study + Antigravity quota dual-ring card
+    clear_text_cmds();
+    fill_rect(384, 494, 196, 284, COL_WHITE);
+    compose_study_card(year, mon, mday, wday);
+    flush_region(384, 494, 196, 284, REFRESH_PARTIAL_AUTO);
 
     // 1. Refresh Weather panel
     clear_text_cmds();
@@ -2210,14 +2574,27 @@ static void render_day_agenda(void) {
     char lines[12][128];
     int n_lines = 0;
 
-    // 1. iCloud ICS events on this date
-    for (int i = 0; i < iphone_cal_count && n_lines < 12; i++) {
-        IPhoneEvent *ev = &iphone_cal_events[i];
-        if (ev->has_date && ev->jdn == target_jdn) {
+    // 1. iCloud ICS events on this date (O(log N) when sorted)
+    int astart = find_cal_jdn_start(target_jdn);
+    if (astart >= 0) {
+        for (int i = astart; i < iphone_cal_count && n_lines < 12; i++) {
+            IPhoneEvent *ev = &iphone_cal_events[i];
+            if (ev->jdn > target_jdn) break;
             if (ev->hour == 0 && ev->min == 0) {
                 snprintf(lines[n_lines++], sizeof(lines[0]), "全天  %s", ev->title);
             } else {
                 snprintf(lines[n_lines++], sizeof(lines[0]), "%02d:%02d  %s", ev->hour, ev->min, ev->title);
+            }
+        }
+    } else {
+        for (int i = 0; i < iphone_cal_count && n_lines < 12; i++) {
+            IPhoneEvent *ev = &iphone_cal_events[i];
+            if (ev->has_date && ev->jdn == target_jdn) {
+                if (ev->hour == 0 && ev->min == 0) {
+                    snprintf(lines[n_lines++], sizeof(lines[0]), "全天  %s", ev->title);
+                } else {
+                    snprintf(lines[n_lines++], sizeof(lines[0]), "%02d:%02d  %s", ev->hour, ev->min, ev->title);
+                }
             }
         }
     }
@@ -2265,6 +2642,228 @@ static void shift_agenda_day(int delta) {
     cal_view_mon = agenda_mon;
 }
 
+// --- Progress Tracker Screen (STATE_TRACKER, 600x800) ---
+static void draw_tracker_nav(void) {
+    if (tracker_task_count == 0) {
+        queue_text_ex(24, 58, W - 48, 38, 26, "进度追踪", ALIGN_CENTER, 1, 1, 0, 255);
+        return;
+    }
+
+    const TrackerTask *t = &tracker_tasks[tracker_task_idx];
+    int multi = (tracker_task_count > 1);
+
+    // Symmetric left/right pill switcher buttons (y=58..96)
+    draw_round_rect(24, 58, 46, 38, 10, multi ? 2 : 1, multi ? COL_BLACK : COL_GRAY_LIGHT);
+    queue_text_ex(24, 58, 46, 38, 20, "◀", ALIGN_CENTER, 1, multi ? 1 : 0, multi ? 0 : 185, 255);
+
+    queue_text_ex(80, 56, 440, 42, 25, t->name, ALIGN_CENTER, 1, 1, 0, 255);
+
+    draw_round_rect(530, 58, 46, 38, 10, multi ? 2 : 1, multi ? COL_BLACK : COL_GRAY_LIGHT);
+    queue_text_ex(530, 58, 46, 38, 20, "▶", ALIGN_CENTER, 1, multi ? 1 : 0, multi ? 0 : 185, 255);
+}
+
+static void draw_tracker_progress_card(void) {
+    if (tracker_task_count == 0) return;
+
+    // Rounded hero card (x=24..576, y=106..210, w=552, h=104)
+    draw_round_rect(24, 106, 552, 104, 14, 2, COL_BLACK);
+
+    int idxs[MAX_TRACKER_SUBS];
+    int n = get_task_subindices(tracker_task_idx, idxs, MAX_TRACKER_SUBS);
+    int done_cnt = 0, done_w = 0, total_w = 0;
+    for (int i = 0; i < n; i++) {
+        const TrackerSub *s = &tracker_subs[idxs[i]];
+        total_w += s->weight;
+        if (s->done) {
+            done_cnt++;
+            done_w += s->weight;
+        }
+    }
+
+    char pct_str[24];
+    if (total_w == 0) {
+        snprintf(pct_str, sizeof(pct_str), "0%%");
+    } else {
+        int tenths = (done_w * 1000 + total_w / 2) / total_w;
+        if (tenths % 10 == 0) {
+            snprintf(pct_str, sizeof(pct_str), "%d%%", tenths / 10);
+        } else {
+            snprintf(pct_str, sizeof(pct_str), "%d.%d%%", tenths / 10, tenths % 10);
+        }
+    }
+    queue_text_ex(42, 114, 220, 54, 42, pct_str, ALIGN_LEFT, 1, 1, 0, 255);
+
+    char stat_top[64], stat_bot[64];
+    snprintf(stat_top, sizeof(stat_top), "已完成 %d / %d 项", done_cnt, n);
+    snprintf(stat_bot, sizeof(stat_bot), "权重 %d / %d  ·  任务 %d/%d",
+             done_w, total_w, tracker_task_idx + 1, tracker_task_count);
+    queue_text_ex(268, 118, 290, 26, 19, stat_top, ALIGN_RIGHT, 1, 1, 35, 255);
+    queue_text_ex(268, 144, 290, 22, 15, stat_bot, ALIGN_RIGHT, 1, 0, 100, 255);
+
+    // Sleek full-width progress bar with subtle 25% / 50% / 75% tick marks
+    int bx = 42, by = 178, bw = 516, bh = 16;
+    draw_round_rect(bx, by, bw, bh, 8, 2, COL_BLACK);
+    int inner_w = bw - 4;
+    int fill_w = 0;
+    if (total_w > 0 && done_w > 0) {
+        fill_w = (done_w * inner_w) / total_w;
+        if (fill_w > inner_w) fill_w = inner_w;
+        if (fill_w >= 6) {
+            fill_round_rect(bx + 2, by + 2, fill_w, bh - 4, 6, COL_BLACK);
+        } else if (fill_w > 0) {
+            fill_rect(bx + 2, by + 2, fill_w, bh - 4, COL_BLACK);
+        }
+    }
+    for (int q = 1; q <= 3; q++) {
+        int tx = bx + 2 + (inner_w * q) / 4;
+        unsigned short tick_col = (tx <= bx + 2 + fill_w) ? COL_WHITE : COL_GRAY_MID;
+        fill_rect(tx, by + 3, 1, bh - 6, tick_col);
+    }
+}
+
+static void draw_tracker_row(int row_idx, const TrackerSub *s, int is_next_undone, int draw_divider) {
+    int ry = TRACKER_LIST_Y + row_idx * TRACKER_ROW_H;
+
+    // Next-up accent bar (matches "今日事项" header style)
+    if (is_next_undone) {
+        fill_rect(14, ry + 16, 4, 36, COL_BLACK);
+    }
+
+    // Left checkbox (cx=28, cy=ry+20, cs=28, r=7)
+    int cx = 28, cy = ry + 20, cs = 28;
+    if (s->done) {
+        fill_round_rect(cx, cy, cs, cs, 7, COL_BLACK);
+        draw_line_thick(cx + 6, cy + 15, cx + 12, cy + 21, 3, COL_WHITE);
+        draw_line_thick(cx + 12, cy + 21, cx + 22, cy + 8, 3, COL_WHITE);
+    } else {
+        draw_round_rect(cx, cy, cs, cs, 7, 2, COL_BLACK);
+    }
+
+    // Middle title
+    queue_text_ex(70, ry + 8, 440, 52, 23, s->title, ALIGN_LEFT, 1, s->done ? 0 : 1, s->done ? 130 : 0, 255);
+
+    // 3-tier weight badge (×1 / ×2 / ×3) at wx=518, wy=ry+19, ww=54, wh=30, r=8
+    int wx = 518, wy = ry + 19, ww = 54, wh = 30;
+    char w_str[12];
+    snprintf(w_str, sizeof(w_str), "×%d", s->weight);
+    if (s->weight >= 3) {
+        if (s->done) {
+            draw_round_rect(wx, wy, ww, wh, 8, 1, COL_GRAY_MID);
+            queue_text_ex(wx, wy, ww, wh, 17, w_str, ALIGN_CENTER, 1, 0, 120, 255);
+        } else {
+            fill_round_rect(wx, wy, ww, wh, 8, COL_BLACK);
+            queue_text_ex(wx, wy, ww, wh, 17, w_str, ALIGN_CENTER, 1, 1, 255, 0);
+        }
+    } else if (s->weight == 2) {
+        draw_round_rect(wx, wy, ww, wh, 8, 2, s->done ? COL_GRAY_MID : COL_BLACK);
+        queue_text_ex(wx, wy, ww, wh, 17, w_str, ALIGN_CENTER, 1, 1, s->done ? 120 : 0, 255);
+    } else {
+        draw_round_rect(wx, wy, ww, wh, 8, 1, COL_GRAY_LIGHT);
+        queue_text_ex(wx, wy, ww, wh, 17, w_str, ALIGN_CENTER, 1, 0, s->done ? 140 : 100, 255);
+    }
+
+    // Indented hairline divider
+    if (draw_divider) {
+        fill_rect(70, ry + TRACKER_ROW_H - 1, 502, 1, COL_GRAY_LIGHT);
+    }
+}
+
+static void draw_tracker_page_dots(void) {
+    draw_circle_ring(290, 782, 4, 2, COL_GRAY_MID);
+    fill_circle(310, 782, 4, COL_BLACK);
+}
+
+static void draw_tracker_list(void) {
+    if (tracker_task_count == 0) {
+        draw_round_rect(56, 236, 488, 252, 16, 2, COL_BLACK);
+        queue_text_ex(76, 266, 448, 42, 26, "暂无追踪任务", ALIGN_CENTER, 1, 1, 25, 255);
+        char ip[64], url[96];
+        get_wifi_ip(ip, sizeof(ip));
+        if (ip[0]) snprintf(url, sizeof(url), "http://%s:8080", ip);
+        else snprintf(url, sizeof(url), "http://<Kobo-IP>:8080");
+        queue_text_ex(76, 324, 448, 32, 20, "请在浏览器打开控制台「进度追踪」添加", ALIGN_CENTER, 1, 0, 85, 255);
+        fill_round_rect(120, 370, 360, 48, 10, COL_BLACK);
+        queue_text_ex(126, 370, 348, 48, 21, url, ALIGN_CENTER, 1, 1, 255, 0);
+        queue_text_ex(76, 434, 448, 28, 17, "左右滑动或按 Home 键返回主桌面", ALIGN_CENTER, 1, 0, 115, 255);
+        return;
+    }
+
+    int idxs[MAX_TRACKER_SUBS];
+    int n = get_task_subindices(tracker_task_idx, idxs, MAX_TRACKER_SUBS);
+    if (n == 0) {
+        draw_round_rect(56, 268, 488, 180, 16, 2, COL_BLACK);
+        queue_text_ex(76, 308, 448, 42, 24, "当前任务暂无子任务", ALIGN_CENTER, 1, 1, 45, 255);
+        queue_text_ex(76, 362, 448, 34, 18, "可在 8080 网页端批量粘贴或编号生成", ALIGN_CENTER, 1, 0, 105, 255);
+        return;
+    }
+
+    int first_undone_idx = -1;
+    for (int i = 0; i < n; i++) {
+        if (!tracker_subs[idxs[i]].done) {
+            first_undone_idx = i;
+            break;
+        }
+    }
+
+    int max_scroll = n - TRACKER_VISIBLE_ROWS;
+    if (max_scroll < 0) max_scroll = 0;
+    if (tracker_scroll > max_scroll) tracker_scroll = max_scroll;
+    if (tracker_scroll < 0) tracker_scroll = 0;
+
+    int show = n - tracker_scroll;
+    if (show > TRACKER_VISIBLE_ROWS) show = TRACKER_VISIBLE_ROWS;
+    for (int r = 0; r < show; r++) {
+        int pos = tracker_scroll + r;
+        draw_tracker_row(r, &tracker_subs[idxs[pos]], (pos == first_undone_idx), (r < show - 1));
+    }
+
+    // Minimalist 4px scrollbar on the far right when scrollable (x=586, y=228..760)
+    if (n > TRACKER_VISIBLE_ROWS) {
+        int track_x = 586, track_y = 228, track_h = 532;
+        fill_rect(track_x + 1, track_y, 2, track_h, COL_GRAY_LIGHT);
+        int thumb_h = (track_h * TRACKER_VISIBLE_ROWS) / n;
+        if (thumb_h < 32) thumb_h = 32;
+        int thumb_y = track_y + ((track_h - thumb_h) * tracker_scroll) / max_scroll;
+        fill_round_rect(track_x, thumb_y, 4, thumb_h, 2, COL_BLACK);
+    }
+}
+
+static void render_tracker(void) {
+    fill_rect(0, 0, W, H, COL_WHITE);
+    draw_status_bar();
+    draw_tracker_nav();
+    draw_tracker_progress_card();
+    draw_tracker_list();
+    draw_tracker_page_dots();
+}
+
+static void refresh_tracker_list(void) {
+    if (++tracker_du_count >= 12) {
+        tracker_du_count = 0;
+        render_mode(REFRESH_FULL_GC16);
+        return;
+    }
+    clear_text_cmds();
+    fill_rect(10, 218, W - 16, 552, COL_WHITE);
+    draw_tracker_list();
+    flush_region(10, 218, W - 16, 552, REFRESH_PARTIAL_DU);
+}
+
+static void refresh_tracker_after_toggle(int r) {
+    (void)r;
+    if (++tracker_du_count >= 12) {
+        tracker_du_count = 0;
+        render_mode(REFRESH_FULL_GC16);
+        return;
+    }
+    // Single atomic grayscale partial refresh over progress card + list (zero nav overprint)
+    clear_text_cmds();
+    fill_rect(10, 104, W - 16, 666, COL_WHITE);
+    draw_tracker_progress_card();
+    draw_tracker_list();
+    flush_region(10, 104, W - 16, 666, REFRESH_PARTIAL_AUTO);
+}
+
 static void render_mode(int refresh_override) {
     clear_text_cmds();
     int mode = REFRESH_PARTIAL_AUTO;
@@ -2304,6 +2903,10 @@ static void render_mode(int refresh_override) {
             render_day_agenda();
             mode = REFRESH_PARTIAL_AUTO;
             break;
+        case STATE_TRACKER:
+            render_tracker();
+            mode = REFRESH_PARTIAL_AUTO;
+            break;
     }
     if (refresh_override >= 0) mode = refresh_override;
     flush_region(0, 0, W, H, mode);
@@ -2320,12 +2923,9 @@ static void enter_lock_mode(void) {
     last_presence_probe = time(NULL);
     int lf = open(LOCK_FLAG_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (lf >= 0) close(lf);
+    // Keep Wi-Fi in idle 802.11 PSM instead of tearing down wpa_supplicant/dhd.ko
+    // (avoids Linux 2.6.35 SDIO driver freezes and makes 1-min wake_probe 100% reliable)
     render_mode(REFRESH_FULL_WAIT);
-    usleep(200000);
-    if (access(WIFI_SCRIPT, R_OK) == 0) {
-        int rc = system("/bin/sh " WIFI_SCRIPT " down >/dev/null 2>&1");
-        (void)rc;
-    }
 }
 
 static void exit_lock_mode(void) {
@@ -2340,12 +2940,9 @@ static void exit_lock_mode(void) {
     load_schedule_rules();
     load_iphone_calendar();
     load_study_log();
+    load_tracker_data();
     load_automation_config();
     render_mode(REFRESH_FULL_GC16);
-    if (access(WIFI_SCRIPT, R_OK) == 0) {
-        int rc = system("/bin/sh " WIFI_SCRIPT " up >/dev/null 2>&1 &");
-        (void)rc;
-    }
 }
 
 static void trigger_wifi_retry(void) {
@@ -2396,8 +2993,14 @@ static void handle_tap(int x, int y) {
                 if (!weather.hourly_valid) {
                     spawn_bg_sync("weather force");
                 }
+            } else if (x < 374 && y >= 266 && y <= 320) {
+                // Tap "日程事项" header to force an immediate iCloud calendar refresh
+                spawn_bg_sync("calendar force");
+            } else if (x >= 374 && y >= 688) {
+                // Tap dual quota rings to force an immediate Antigravity quota refresh
+                spawn_bg_sync("quota force");
             } else if (x >= 374 && y >= 486) {
-                // Tap bottom-right Study Card to manually log/edit today's study hours
+                // Tap bottom-right Study Card upper area to manually log/edit today's study hours
                 open_study_prompt(0);
             } else if (x < 374 && y >= 486 && y <= 536) {
                 // Calendar month header: < prev | center reset to today | > next
@@ -2622,9 +3225,86 @@ static void handle_tap(int x, int y) {
             }
             break;
 
+        case STATE_TRACKER:
+            if (y >= 50 && y <= 102 && tracker_task_count > 1) {
+                if (x < 96) {
+                    tracker_task_idx = (tracker_task_idx - 1 + tracker_task_count) % tracker_task_count;
+                    tracker_autoscroll_to_first_undone();
+                    tracker_du_count = 0;
+                    render_mode(REFRESH_FULL_GC16);
+                } else if (x > 504) {
+                    tracker_task_idx = (tracker_task_idx + 1) % tracker_task_count;
+                    tracker_autoscroll_to_first_undone();
+                    tracker_du_count = 0;
+                    render_mode(REFRESH_FULL_GC16);
+                }
+            } else if (y >= TRACKER_LIST_Y && y < TRACKER_LIST_Y + TRACKER_VISIBLE_ROWS * TRACKER_ROW_H) {
+                int r = (y - TRACKER_LIST_Y) / TRACKER_ROW_H;
+                int idxs[MAX_TRACKER_SUBS];
+                int n = get_task_subindices(tracker_task_idx, idxs, MAX_TRACKER_SUBS);
+                int pos = tracker_scroll + r;
+                if (r >= 0 && r < TRACKER_VISIBLE_ROWS && pos >= 0 && pos < n) {
+                    tracker_subs[idxs[pos]].done ^= 1;
+                    save_tracker_subtasks();
+                    refresh_tracker_after_toggle(r);
+                }
+            }
+            break;
+
         case STATE_LOCK:
             break;
     }
+}
+
+static void handle_touch_end(int sx, int sy, int ex, int ey) {
+    int dx = ex - sx;
+    int dy = ey - sy;
+    int adx = abs(dx);
+    int ady = abs(dy);
+
+    // 1. Horizontal swipe: snappy 90px flick (safe now that pre-BTN_TOUCH=1 packets are ignored)
+    if (adx >= 90 && adx * 10 >= ady * 15) {
+        if (ui_state == STATE_LOCK || ui_state == STATE_STUDY_PROMPT) {
+            return;
+        }
+        if (ui_state == STATE_CLOCK) {
+            load_tracker_data();
+            tracker_autoscroll_to_first_undone();
+            ui_state = STATE_TRACKER;
+            tracker_du_count = 0;
+            render_mode(REFRESH_PARTIAL_AUTO);
+        } else if (ui_state == STATE_TRACKER) {
+            ui_state = STATE_CLOCK;
+            render_mode(REFRESH_PARTIAL_AUTO);
+        }
+        return;
+    }
+
+    // 2. Vertical swipe inside Progress Tracker: scroll subtasks proportionally
+    if (ui_state == STATE_TRACKER && ady >= 50 && ady * 10 >= adx * 14) {
+        int idxs[MAX_TRACKER_SUBS];
+        int n = get_task_subindices(tracker_task_idx, idxs, MAX_TRACKER_SUBS);
+        int max_scroll = n - TRACKER_VISIBLE_ROWS;
+        if (max_scroll <= 0) return;
+
+        int rows = (ady + 35) / 70;
+        if (rows < 2) rows = 2;
+        if (rows > 7) rows = 7;
+
+        int old_scroll = tracker_scroll;
+        if (dy < 0) tracker_scroll += rows; // swipe up -> scroll down
+        else tracker_scroll -= rows;        // swipe down -> scroll up
+
+        if (tracker_scroll < 0) tracker_scroll = 0;
+        if (tracker_scroll > max_scroll) tracker_scroll = max_scroll;
+        if (tracker_scroll != old_scroll) {
+            refresh_tracker_list();
+        }
+        return;
+    }
+
+    // 3. Regular tap fallback: unconditionally tap final exact 600x800 (ex, ey)
+    handle_tap(ex, ey);
 }
 
 static void on_sigterm(int s) { (void)s; running = 0; }
@@ -2661,6 +3341,26 @@ int main(int argc, char **argv) {
         close(wdfd);
     }
 
+    // Singleton self-heal: cleanly stop any previous instance recorded in PID_FILE
+    FILE *opf = fopen(PID_FILE, "r");
+    if (opf) {
+        int old_pid = 0;
+        if (fscanf(opf, "%d", &old_pid) == 1 && old_pid > 1 && old_pid != (int)getpid()) {
+            if (kill((pid_t)old_pid, 0) == 0) {
+                kill((pid_t)old_pid, SIGTERM);
+                for (int w = 0; w < 5; w++) {
+                    usleep(100000);
+                    if (kill((pid_t)old_pid, 0) != 0) break;
+                }
+                if (kill((pid_t)old_pid, 0) == 0) {
+                    kill((pid_t)old_pid, SIGKILL);
+                    usleep(100000);
+                }
+            }
+        }
+        fclose(opf);
+    }
+
     FILE *pf = fopen(PID_FILE, "w");
     if (pf) { fprintf(pf, "%d\n", (int)getpid()); fclose(pf); }
 
@@ -2675,14 +3375,21 @@ int main(int argc, char **argv) {
     sigaction(SIGUSR2, &sa, NULL);
     sa.sa_handler = on_sighup;
     sigaction(SIGHUP, &sa, NULL);
+    // Auto-reap async child processes (zero zombies)
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = SIG_IGN;
+    sa.sa_flags = SA_NOCLDWAIT;
+    sigaction(SIGCHLD, &sa, NULL);
 
     unlink(LOCK_FLAG_FILE);
     unlink(REQ_LOCK_FLAG_FILE);
     init_fbink();
     load_weather_cache();
+    load_quota_cache();
     load_schedule_rules();
     load_iphone_calendar();
     load_study_log();
+    load_tracker_data();
     load_automation_config();
 
     struct pollfd pfds[4];
@@ -2715,6 +3422,8 @@ int main(int argc, char **argv) {
     spawn_bg_sync("auto");
 
     int cur_x = 0, cur_y = 0, touch_down = 0;
+    int touch_start_x = 0, touch_start_y = 0;
+    int got_start_x = 0, got_start_y = 0;
     long long last_tap_ms = 0;
     long long last_key_ms = 0;
 
@@ -2744,6 +3453,7 @@ int main(int argc, char **argv) {
                 load_schedule_rules();
                 load_iphone_calendar();
                 load_study_log();
+                load_tracker_data();
                 load_automation_config();
                 get_kobo_time(&yr, &mo, &md, &wd, &hr, &last_rendered_min, &sc);
                 last_rendered_mday = md;
@@ -2755,18 +3465,23 @@ int main(int argc, char **argv) {
             got_data_signal = 0;
             if (access(REQ_LOCK_FLAG_FILE, F_OK) == 0) {
                 unlink(REQ_LOCK_FLAG_FILE);
-                if (ui_state == STATE_CLOCK && auto_cfg.iphone_enabled) {
+                if ((ui_state == STATE_CLOCK || ui_state == STATE_TRACKER) && auto_cfg.iphone_enabled) {
                     enter_lock_mode();
                     continue;
                 }
             }
             load_weather_cache();
+            load_quota_cache();
             load_schedule_rules();
             load_iphone_calendar();
             load_study_log();
+            load_tracker_data();
             load_automation_config();
             if (ui_state == STATE_CLOCK) {
                 render_clock_data_refresh();
+            } else if (ui_state == STATE_TRACKER) {
+                tracker_du_count = 0;
+                render();
             } else if (ui_state == STATE_SYSINFO || ui_state == STATE_WEATHER || ui_state == STATE_DAY_AGENDA) {
                 render();
             }
@@ -2791,19 +3506,14 @@ int main(int argc, char **argv) {
             }
         }
 
-        // 2. Bidirectional iPhone LAN presence check (clock-aligned e.g. :00/:10/:20/:30/:40/:50)
-        //    - Locked (outside night sleep window): probe -> if online, auto-unlock
-        //    - Unlocked on Clock home screen: probe -> if offline (confirmed), auto-lock
-        if (auto_cfg.iphone_enabled && (ui_state == STATE_CLOCK || (ui_state == STATE_LOCK && !is_in_sleep_window(cur_hm)))) {
-            int iv = auto_cfg.iphone_interval_min;
-            if (iv < 1) iv = 1;
+        // 2. Bidirectional iPhone LAN presence check:
+        //    - Locked (outside night sleep window): wake_probe every 1 minute
+        //    - Unlocked on Clock or Tracker screen: away_probe every 10 minutes (:00/:10/:20/:30/:40/:50)
+        if (auto_cfg.iphone_enabled && (ui_state == STATE_CLOCK || ui_state == STATE_TRACKER || (ui_state == STATE_LOCK && !is_in_sleep_window(cur_hm)))) {
+            int iv = (ui_state == STATE_LOCK) ? 1 : 10;
             int probe_due = 0;
             long slot = (long)day_key * 1440L + (long)cur_hm;
-            if (60 % iv == 0) {
-                if ((cur_min % iv == 0) && slot != last_presence_slot) {
-                    probe_due = 1;
-                }
-            } else if (now_s - last_presence_probe >= (long)iv * 60L) {
+            if ((cur_min % iv == 0) && slot != last_presence_slot) {
                 probe_due = 1;
             }
             if (probe_due) {
@@ -2811,14 +3521,14 @@ int main(int argc, char **argv) {
                 last_presence_probe = now_s;
                 if (ui_state == STATE_LOCK) {
                     spawn_presence_probe("wake_probe");
-                } else if (ui_state == STATE_CLOCK && (now_s - last_manual_wake >= 50)) {
+                } else if ((ui_state == STATE_CLOCK || ui_state == STATE_TRACKER) && (now_s - last_manual_wake >= 50)) {
                     spawn_presence_probe("away_probe");
                 }
             }
         }
 
         int timeout_ms = 25000;
-        if (ui_state == STATE_CLOCK) {
+        if (ui_state == STATE_CLOCK || ui_state == STATE_TRACKER) {
             // Mandatory weekday study check-in prompt after 20:00 if not logged today
             int iso_wday = (wd == 0) ? 7 : wd;
             if (iso_wday >= 1 && iso_wday <= 5 && hr >= 20) {
@@ -2838,7 +3548,14 @@ int main(int argc, char **argv) {
                 int full_clear = (md != last_rendered_mday) || (cur_min % 15 == 0);
                 last_rendered_min = cur_min;
                 last_rendered_mday = md;
-                render_clock_tick(full_clear);
+                if (ui_state == STATE_CLOCK) {
+                    render_clock_tick(full_clear);
+                } else {
+                    clear_text_cmds();
+                    fill_rect(0, 0, W, 46, COL_WHITE);
+                    draw_status_bar();
+                    flush_region(0, 0, W, 46, REFRESH_PARTIAL_DU);
+                }
             }
 
             // Periodic 3h weather & 24h time check (non-blocking background script, 10-min retry cooldown)
@@ -2847,10 +3564,10 @@ int main(int argc, char **argv) {
                 last_sync_attempt = now_s;
                 spawn_bg_sync("auto");
             }
-            // Periodic 1-min iCloud ICS calendar sync while screen is awake
-            if (now_s - last_cal_sync >= 60) {
+            // Periodic 10-min iCloud ICS calendar & Antigravity quota sync while screen is awake
+            if (now_s - last_cal_sync >= 600) {
                 last_cal_sync = now_s;
-                spawn_bg_sync("calendar");
+                spawn_bg_sync("periodic");
             }
 
             timeout_ms = (60 - cur_sec) * 1000 + 200;
@@ -2868,30 +3585,44 @@ int main(int argc, char **argv) {
             struct input_event ev;
             while (read(pfds[i].fd, &ev, sizeof(ev)) == sizeof(ev)) {
                 if (ev.type == EV_ABS) {
+                    // zForce-ir-touch (ABS=1030003) emits ABS_X/ABS_Y (NOT ABS_MT_POSITION_X/Y).
+                    // Pre-BTN_TOUCH=1 packets can contain a stale 90deg-rotated coord, so only
+                    // latch touch_start_x/y AFTER touch_down == 1.
                     if (ev.code == ABS_X || ev.code == ABS_MT_POSITION_X) {
+                        if (touch_down && !got_start_x) {
+                            touch_start_x = ev.value;
+                            got_start_x = 1;
+                        }
                         cur_x = ev.value;
-                        touch_down = 1;
                     } else if (ev.code == ABS_Y || ev.code == ABS_MT_POSITION_Y) {
+                        if (touch_down && !got_start_y) {
+                            touch_start_y = ev.value;
+                            got_start_y = 1;
+                        }
                         cur_y = ev.value;
-                        touch_down = 1;
                     } else if (ev.code == ABS_MT_TRACKING_ID && ev.value == -1 && touch_down) {
                         touch_down = 0;
-                        long long t = now_ms();
-                        if (t - last_tap_ms > 180) {
-                            last_tap_ms = t;
-                            handle_tap(cur_x, cur_y);
+                        int sx = got_start_x ? touch_start_x : cur_x;
+                        int sy = got_start_y ? touch_start_y : cur_y;
+                        got_start_x = 0; got_start_y = 0;
+                        if (now_ms() - last_tap_ms > 220) {
+                            handle_touch_end(sx, sy, cur_x, cur_y);
+                            last_tap_ms = now_ms();
                         }
                     }
                 } else if (ev.type == EV_KEY) {
                     if (ev.code == BTN_TOUCH || ev.code == BTN_MOUSE) {
                         if (ev.value == 1) {
                             touch_down = 1;
-                        } else if (ev.value == 0) {
+                            got_start_x = 0; got_start_y = 0;
+                        } else if (ev.value == 0 && touch_down) {
                             touch_down = 0;
-                            long long t = now_ms();
-                            if (t - last_tap_ms > 180) {
-                                last_tap_ms = t;
-                                handle_tap(cur_x, cur_y);
+                            int sx = got_start_x ? touch_start_x : cur_x;
+                            int sy = got_start_y ? touch_start_y : cur_y;
+                            got_start_x = 0; got_start_y = 0;
+                            if (now_ms() - last_tap_ms > 220) {
+                                handle_touch_end(sx, sy, cur_x, cur_y);
+                                last_tap_ms = now_ms();
                             }
                         }
                     } else if (ev.value == 1) {

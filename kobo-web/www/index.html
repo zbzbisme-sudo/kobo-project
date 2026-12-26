@@ -6,7 +6,7 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="theme-color" content="#f5f4f0">
   <title>Kobo 墨水屏终端</title>
-  <link rel="stylesheet" href="/style.css?v=20261204b">
+  <link rel="stylesheet" href="/style.css?v=20261225">
 </head>
 <body>
   <main>
@@ -40,6 +40,7 @@
 
     <nav class="tabs" role="tablist">
       <button id="tab-sched" type="button" class="tab active" role="tab" aria-selected="true">重复事项</button>
+      <button id="tab-tracker" type="button" class="tab" role="tab" aria-selected="false">进度追踪</button>
       <button id="tab-cast" type="button" class="tab" role="tab" aria-selected="false">照片投屏</button>
       <button id="tab-device" type="button" class="tab" role="tab" aria-selected="false">设备管理</button>
     </nav>
@@ -95,7 +96,59 @@
       </ul>
     </section>
 
-    <!-- Tab 2: Photo Cast -->
+    <!-- Tab 2: Progress Tracker -->
+    <section id="panel-tracker" class="hidden">
+      <div class="card">
+        <div class="card-head">
+          <h2>任务列表</h2>
+          <span class="hint-inline">Kobo 左右滑即可切换</span>
+        </div>
+        <div class="tr-add-row">
+          <input id="tr-task-name" type="text" class="input" maxlength="40" placeholder="新建任务，例如：CS285 强化学习">
+          <button id="tr-task-add" type="button" class="primary tr-inline-btn">新建</button>
+        </div>
+        <ul id="tr-task-list" class="tr-task-list">
+          <li class="empty">正在加载任务…</li>
+        </ul>
+      </div>
+
+      <div id="tr-detail-card" class="card hidden">
+        <div class="card-head">
+          <h2 id="tr-cur-title">子任务管理</h2>
+          <span id="tr-cur-summary" class="hint-inline">0%</span>
+        </div>
+        <div class="tr-bar-track"><div id="tr-cur-bar" class="tr-bar-fill"></div></div>
+
+        <label class="field-label" for="tr-sub-input">添加子任务（支持多行批量粘贴，每行一条）</label>
+        <textarea id="tr-sub-input" class="input tr-textarea" rows="3" placeholder="例如：&#10;第01讲 强化学习导论&#10;第02讲 策略梯度基础"></textarea>
+        <div class="tr-sub-controls">
+          <div class="tr-weight-pick" role="group" aria-label="默认权重">
+            <span class="tr-wlabel">权重</span>
+            <button type="button" class="tr-wpill active" data-w="1">×1</button>
+            <button type="button" class="tr-wpill" data-w="2">×2</button>
+            <button type="button" class="tr-wpill" data-w="3">×3</button>
+          </div>
+          <button id="tr-sub-add" type="button" class="primary tr-inline-btn">添加到任务</button>
+        </div>
+
+        <details class="tr-gen-box">
+          <summary>编号批量生成（例如：第 1~20 讲）</summary>
+          <div class="tr-gen-grid">
+            <input id="tr-gen-pre" type="text" class="input" value="第" placeholder="前缀">
+            <input id="tr-gen-start" type="number" class="input" value="1" min="1" max="200">
+            <span class="tr-gen-sep">~</span>
+            <input id="tr-gen-end" type="number" class="input" value="10" min="1" max="200">
+            <input id="tr-gen-suf" type="text" class="input" value="讲" placeholder="后缀">
+          </div>
+          <button id="tr-gen-btn" type="button" class="secondary tr-gen-submit">一键生成并添加</button>
+        </details>
+
+        <p id="tr-status" class="feedback" aria-live="polite"></p>
+        <ul id="tr-sub-list" class="tr-sub-list"></ul>
+      </div>
+    </section>
+
+    <!-- Tab 3: Photo Cast -->
     <section id="panel-cast" class="hidden">
       <div class="card">
         <div class="card-head">
@@ -160,6 +213,6 @@
       </div>
     </section>
   </main>
-  <script src="/app.js?v=20261215b"></script>
+  <script src="/app.js?v=20261225b"></script>
 </body>
 </html>

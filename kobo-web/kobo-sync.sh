@@ -16,13 +16,18 @@ LOC_CACHE="$BASE/weather.loc"
 CAL_CONF="$BASE/calendar.conf"
 CAL_OUT="$BASE/iphone_calendar.txt"
 CAL_STAMP="$BASE/last_calsync"
+QUOTA_CONF="$BASE/quota.conf"
+QUOTA_TMP=/tmp/kobo-quota.cache
+QUOTA_PERSIST="$BASE/quota.cache"
+QUOTA_STAMP="$BASE/last_quotasync"
 TIME_STAMP_FILE="$BASE/last_timesync"
 SYNC_LOCK=/tmp/kobo-sync.lock
 PIDFILE=/tmp/kobo-gallery.pid
 
 TIME_INTERVAL=86400
 WEATHER_INTERVAL=10800
-CAL_INTERVAL=60
+CAL_INTERVAL=600
+QUOTA_INTERVAL=600
 
 NOW=$(/bin/date +%s 2>/dev/null || echo 0)
 
@@ -43,7 +48,7 @@ acquire_sync_lock() {
         fi
     fi
     printf '%s %s\n' "$$" "$NOW" > "$SYNC_LOCK"
-    trap 'rm -f "$SYNC_LOCK" /tmp/kobo-cal.ics /tmp/kobo-cal-parsed.txt' EXIT
+    trap 'rm -f "$SYNC_LOCK" /tmp/kobo-cal.ics /tmp/kobo-cal-parsed.txt /tmp/kobo-quota.new' EXIT
 }
 
 notify_ui() {
@@ -164,65 +169,89 @@ sync_weather() {
     JSON=$("$CURL" -fsS --connect-timeout 4 --max-time 10 "$URL" 2>/dev/null)
     [ -z "$JSON" ] && return 1
 
-    # Extract current, daily & 48h hourly blocks cleanly via sed/awk
-    CUR_BLK=$(printf '%s' "$JSON" | sed -n 's/.*"current":{\([^}]*\)}.*/\1/p')
-    DAY_BLK=$(printf '%s' "$JSON" | sed -n 's/.*"daily":{\([^}]*\)}.*/\1/p')
-    HR_BLK=$(printf '%s' "$JSON" | sed -n 's/.*"hourly":{\([^}]*\)}.*/\1/p')
-    [ -z "$CUR_BLK" ] || [ -z "$DAY_BLK" ] && return 1
-
-    CUR_TEMP=$(printf '%s' "$CUR_BLK" | sed -n 's/.*"temperature_2m":\([-0-9.]*\).*/\1/p' | awk '{printf "%d", ($1>=0 ? $1+0.5 : $1-0.5)}')
-    CUR_CODE=$(printf '%s' "$CUR_BLK" | sed -n 's/.*"weather_code":\([0-9]*\).*/\1/p')
-    CUR_HUM=$(printf '%s' "$CUR_BLK" | sed -n 's/.*"relative_humidity_2m":\([0-9.]*\).*/\1/p' | awk '{printf "%d", $1+0.5}')
-
-    DCODES=$(printf '%s' "$DAY_BLK" | sed -n 's/.*"weather_code":\[\([^]]*\)\].*/\1/p')
-    DMAXS=$(printf '%s' "$DAY_BLK" | sed -n 's/.*"temperature_2m_max":\[\([^]]*\)\].*/\1/p')
-    DMINS=$(printf '%s' "$DAY_BLK" | sed -n 's/.*"temperature_2m_min":\[\([^]]*\)\].*/\1/p')
-    DPOPS=$(printf '%s' "$DAY_BLK" | sed -n 's/.*"precipitation_probability_max":\[\([^]]*\)\].*/\1/p')
-
-    TODAY_CODE=$(printf '%s' "$DCODES" | awk -F, '{print $1}')
-    TOM_CODE=$(printf '%s' "$DCODES" | awk -F, '{print $2}')
-    TODAY_MAX=$(printf '%s' "$DMAXS" | awk -F, '{printf "%d", ($1>=0 ? $1+0.5 : $1-0.5)}')
-    TOM_MAX=$(printf '%s' "$DMAXS" | awk -F, '{printf "%d", ($2>=0 ? $2+0.5 : $2-0.5)}')
-    TODAY_MIN=$(printf '%s' "$DMINS" | awk -F, '{printf "%d", ($1>=0 ? $1+0.5 : $1-0.5)}')
-    TOM_MIN=$(printf '%s' "$DMINS" | awk -F, '{printf "%d", ($2>=0 ? $2+0.5 : $2-0.5)}')
-    TODAY_POP=$(printf '%s' "$DPOPS" | awk -F, '{printf "%d", $1+0}')
-    TOM_POP=$(printf '%s' "$DPOPS" | awk -F, '{printf "%d", $2+0}')
-
-    # Round 48 hourly temperatures to integers; extract 48 hourly precip probs & weather codes
-    H_TEMP=""
-    H_POP=""
-    H_CODE=""
-    if [ -n "$HR_BLK" ]; then
-        H_TEMP=$(printf '%s' "$HR_BLK" | sed -n 's/.*"temperature_2m":\[\([^]]*\)\].*/\1/p' | awk -F, '{for(i=1;i<=NF&&i<=48;i++){v=($i>=0?$i+0.5:$i-0.5); printf "%s%d",(i>1?",":""),v}}')
-        H_POP=$(printf '%s' "$HR_BLK" | sed -n 's/.*"precipitation_probability":\[\([^]]*\)\].*/\1/p' | awk -F, '{for(i=1;i<=NF&&i<=48;i++){printf "%s%d",(i>1?",":""),$i+0}}')
-        H_CODE=$(printf '%s' "$HR_BLK" | sed -n 's/.*"weather_code":\[\([^]]*\)\].*/\1/p' | awk -F, '{for(i=1;i<=NF&&i<=48;i++){printf "%s%d",(i>1?",":""),$i+0}}')
-    fi
-
-    [ -z "$CUR_TEMP" ] || [ -z "$TOM_MAX" ] && return 1
-
     NOW_TS=$(/bin/date +%s 2>/dev/null || echo 0)
     NOW_HM=$(/bin/date +%H:%M 2>/dev/null || echo "--:--")
 
-    {
-        printf 'CITY=%s\n' "$CITY"
-        printf 'UPDATED_TS=%s\n' "$NOW_TS"
-        printf 'UPDATED_HM=%s\n' "$NOW_HM"
-        printf 'CUR_TEMP=%s\n' "$CUR_TEMP"
-        printf 'CUR_CODE=%s\n' "${CUR_CODE:-0}"
-        printf 'CUR_HUM=%s\n' "${CUR_HUM:-0}"
-        printf 'TODAY_CODE=%s\n' "${TODAY_CODE:-0}"
-        printf 'TODAY_MIN=%s\n' "$TODAY_MIN"
-        printf 'TODAY_MAX=%s\n' "$TODAY_MAX"
-        printf 'TODAY_POP=%s\n' "${TODAY_POP:-0}"
-        printf 'TOM_CODE=%s\n' "${TOM_CODE:-0}"
-        printf 'TOM_MIN=%s\n' "$TOM_MIN"
-        printf 'TOM_MAX=%s\n' "$TOM_MAX"
-        printf 'TOM_POP=%s\n' "${TOM_POP:-0}"
-        [ -n "$H_TEMP" ] && printf 'H_TEMP=%s\n' "$H_TEMP"
-        [ -n "$H_POP" ]  && printf 'H_POP=%s\n' "$H_POP"
-        [ -n "$H_CODE" ] && printf 'H_CODE=%s\n' "$H_CODE"
-    } > "${WEATHER_TMP}.new"
+    # Single-pass POSIX awk JSON parser (replaces 15+ sed/awk subshells)
+    printf '%s\n' "$JSON" | awk -v city="$CITY" -v ts="$NOW_TS" -v hm="$NOW_HM" '
+    function round_int(v) { return (v + 0 >= 0) ? int(v + 0.5) : int(v - 0.5) }
+    function get_block(s, key,   p, rest, e) {
+        p = index(s, "\"" key "\":{")
+        if (p == 0) return ""
+        rest = substr(s, p + length(key) + 4)
+        e = index(rest, "}")
+        if (e == 0) return ""
+        return substr(rest, 1, e - 1)
+    }
+    function get_num(blk, key,   p, rest) {
+        p = index(blk, "\"" key "\":")
+        if (p == 0) return ""
+        rest = substr(blk, p + length(key) + 3)
+        if (match(rest, /^-?[0-9.]+/)) return substr(rest, RSTART, RLENGTH)
+        return ""
+    }
+    function get_arr(blk, key, out,   p, rest, e, raw) {
+        p = index(blk, "\"" key "\":[")
+        if (p == 0) return 0
+        rest = substr(blk, p + length(key) + 4)
+        e = index(rest, "]")
+        if (e == 0) return 0
+        raw = substr(rest, 1, e - 1)
+        return split(raw, out, ",")
+    }
+    function join_ints(arr, n, do_round,   i, res, v, lim) {
+        lim = (n < 48) ? n : 48
+        res = ""
+        for (i = 1; i <= lim; i++) {
+            v = do_round ? round_int(arr[i] + 0) : int(arr[i] + 0)
+            res = (i == 1) ? ("" v) : (res "," v)
+        }
+        return res
+    }
+    { buf = buf $0 }
+    END {
+        cb = get_block(buf, "current")
+        db = get_block(buf, "daily")
+        hb = get_block(buf, "hourly")
+        if (cb == "" || db == "") exit 1
 
+        ct = get_num(cb, "temperature_2m")
+        cc = get_num(cb, "weather_code")
+        ch = get_num(cb, "relative_humidity_2m")
+
+        get_arr(db, "weather_code", dc)
+        get_arr(db, "temperature_2m_max", dx)
+        get_arr(db, "temperature_2m_min", dn)
+        get_arr(db, "precipitation_probability_max", dp)
+
+        if (ct == "" || dx[2] == "") exit 1
+
+        printf "CITY=%s\n", city
+        printf "UPDATED_TS=%s\n", ts
+        printf "UPDATED_HM=%s\n", hm
+        printf "CUR_TEMP=%d\n", round_int(ct + 0)
+        printf "CUR_CODE=%d\n", (cc == "" ? 0 : int(cc + 0))
+        printf "CUR_HUM=%d\n", (ch == "" ? 0 : round_int(ch + 0))
+        printf "TODAY_CODE=%d\n", int(dc[1] + 0)
+        printf "TODAY_MIN=%d\n", round_int(dn[1] + 0)
+        printf "TODAY_MAX=%d\n", round_int(dx[1] + 0)
+        printf "TODAY_POP=%d\n", int(dp[1] + 0)
+        printf "TOM_CODE=%d\n", int(dc[2] + 0)
+        printf "TOM_MIN=%d\n", round_int(dn[2] + 0)
+        printf "TOM_MAX=%d\n", round_int(dx[2] + 0)
+        printf "TOM_POP=%d\n", int(dp[2] + 0)
+
+        if (hb != "") {
+            nt = get_arr(hb, "temperature_2m", ht)
+            np = get_arr(hb, "precipitation_probability", hp)
+            nc = get_arr(hb, "weather_code", hc)
+            if (nt > 0) printf "H_TEMP=%s\n", join_ints(ht, nt, 1)
+            if (np > 0) printf "H_POP=%s\n", join_ints(hp, np, 0)
+            if (nc > 0) printf "H_CODE=%s\n", join_ints(hc, nc, 0)
+        }
+    }' > "${WEATHER_TMP}.new" || { rm -f "${WEATHER_TMP}.new"; return 1; }
+
+    [ -s "${WEATHER_TMP}.new" ] || { rm -f "${WEATHER_TMP}.new"; return 1; }
     mv "${WEATHER_TMP}.new" "$WEATHER_TMP"
     cp "$WEATHER_TMP" "$WEATHER_PERSIST" 2>/dev/null
     notify_ui
@@ -424,6 +453,59 @@ sync_calendar() {
     return 0
 }
 
+sync_quota() {
+    FORCE="$1"
+    if [ ! -f "$QUOTA_TMP" ] && [ -f "$QUOTA_PERSIST" ]; then
+        cp "$QUOTA_PERSIST" "$QUOTA_TMP" 2>/dev/null
+    fi
+
+    LAST=0
+    [ -f "$QUOTA_STAMP" ] && LAST=$(cat "$QUOTA_STAMP" 2>/dev/null)
+    case "$LAST" in
+        ''|*[!0-9]*) LAST=0 ;;
+    esac
+    if [ "$FORCE" != "force" ] && [ "$LAST" -gt 0 ] && [ "$NOW" -ge "$LAST" ]; then
+        DIFF=$((NOW - LAST))
+        if [ "$DIFF" -lt "$QUOTA_INTERVAL" ]; then
+            return 0
+        fi
+    fi
+
+    QUOTA_URL="http://192.168.0.213:8095/quota"
+    if [ -f "$QUOTA_CONF" ]; then
+        # shellcheck disable=SC1090
+        . "$QUOTA_CONF"
+    fi
+    [ -z "$QUOTA_URL" ] && return 0
+    [ ! -x "$CURL" ] && return 1
+
+    REQ_URL="$QUOTA_URL"
+    if [ "$FORCE" = "force" ]; then
+        case "$REQ_URL" in
+            *\?*) REQ_URL="${REQ_URL}&force=1" ;;
+            *) REQ_URL="${REQ_URL}?force=1" ;;
+        esac
+    fi
+
+    "$CURL" -fsS --connect-timeout 3 --max-time 18 "$REQ_URL" -o /tmp/kobo-quota.new 2>/dev/null || return 1
+    if ! grep -q '^VALID=' /tmp/kobo-quota.new 2>/dev/null; then
+        rm -f /tmp/kobo-quota.new
+        return 1
+    fi
+
+    CHANGED=1
+    if [ -f "$QUOTA_TMP" ] && cmp -s /tmp/kobo-quota.new "$QUOTA_TMP"; then
+        CHANGED=0
+    fi
+    mv -f /tmp/kobo-quota.new "$QUOTA_TMP"
+    cp "$QUOTA_TMP" "$QUOTA_PERSIST" 2>/dev/null || true
+    /bin/date +%s > "$QUOTA_STAMP" 2>/dev/null
+    if [ "$CHANGED" = "1" ] || [ "$FORCE" = "force" ]; then
+        notify_ui
+    fi
+    return 0
+}
+
 MODE="${1:-auto}"
 FORCE="${2:-}"
 
@@ -439,9 +521,17 @@ case "$MODE" in
     calendar)
         sync_calendar "$FORCE"
         ;;
+    quota)
+        sync_quota "$FORCE"
+        ;;
+    periodic)
+        sync_calendar "$FORCE"
+        sync_quota "$FORCE"
+        ;;
     auto)
         sync_time "$FORCE"
         sync_weather "$FORCE"
         sync_calendar "$FORCE"
+        sync_quota "$FORCE"
         ;;
 esac

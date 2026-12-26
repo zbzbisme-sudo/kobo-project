@@ -1,12 +1,11 @@
 #!/bin/sh
 # Kobo N905B Custom Terminal Boot & Supervisor Script
-# Cleanly terminates stock `sickel` watchdog + `nickel` UI via SIGTERM and supervises custom UI
+# Delegates service lifecycle to kobo-ctl.sh and keeps RESCUE failsafe intact
 
 BASE=/mnt/onboard/.adds/kobo-dashboard-web
+CTL="$BASE/kobo-ctl.sh"
 BIN="$BASE/bin/kobo-gallery"
 RUN_BIN=/tmp/kobo-gallery-bin
-WIFI_SH="$BASE/kobo-wifi.sh"
-HTTPD_SH="$BASE/kobo-dashboard-httpd.sh"
 RESCUE_FLAG=/mnt/onboard/RESCUE
 LOGFILE=/tmp/kobo-boot.log
 
@@ -14,13 +13,13 @@ log() {
     echo "[$(date +%H:%M:%S)] $1" >> "$LOGFILE"
 }
 
-# 1. Always ensure telnetd (via inetd) & Dropbear SSH + tools (fbink/curl) are available
+# 1. Ensure telnetd (rescue), Dropbear SSH, and Web Console are up
 if ! pidof inetd >/dev/null 2>&1; then
     /usr/sbin/inetd /etc/inetd.conf &
 fi
-if [ -f "$BASE/kobo-ssh.sh" ]; then
-    /bin/sh "$BASE/kobo-ssh.sh" >/dev/null 2>&1 &
-fi
+chmod +x "$CTL" "$BIN" "$BASE/kobo-wifi.sh" "$BASE/kobo-sync.sh" "$BASE/kobo-presence.sh" "$BASE/www/cgi-bin/"*.cgi 2>/dev/null
+/bin/sh "$CTL" start-ssh
+/bin/sh "$CTL" start-web
 
 # 2. Failsafe check: if /mnt/onboard/RESCUE exists, keep stock system & exit
 if [ -f "$RESCUE_FLAG" ]; then
@@ -28,13 +27,7 @@ if [ -f "$RESCUE_FLAG" ]; then
     exit 0
 fi
 
-mkdir -p /mnt/onboard/gallery
-chmod +x "$BIN" "$WIFI_SH" "$HTTPD_SH" "$BASE/www/cgi-bin/"*.cgi 2>/dev/null
-
-# 3. Ensure Web Cast HTTPD is running on port 8080
-/bin/sh "$HTTPD_SH"
-
-# 4. Supervisor loop: wait briefly for WiFi init, then terminate sickel/nickel & launch custom UI
+# 3. Supervisor loop: wait briefly for WiFi init, terminate stock UI, and supervise kobo-gallery
 (
     sleep 4
     killall -TERM sickel fickel strickel hindenburg nickel adobe-fulfillment on-animator.sh kobo-dashboard-listen.sh 2>/dev/null
@@ -45,7 +38,7 @@ chmod +x "$BIN" "$WIFI_SH" "$HTTPD_SH" "$BASE/www/cgi-bin/"*.cgi 2>/dev/null
 
     while [ ! -f "$RESCUE_FLAG" ]; do
         if [ -f "$BIN" ]; then
-            cp "$BIN" "$RUN_BIN" 2>/dev/null && chmod +x "$RUN_BIN" 2>/dev/null
+            cp -f "$BIN" "$RUN_BIN" 2>/dev/null && chmod +x "$RUN_BIN" 2>/dev/null
             log "Starting kobo-gallery unified terminal..."
             if [ -x "$RUN_BIN" ]; then
                 "$RUN_BIN" </dev/null >/tmp/kobo-gallery.log 2>&1

@@ -1,17 +1,14 @@
 #!/bin/sh
-# Kobo N905B Bidirectional LAN iPhone Presence Detector
-# Detects iPhone on local LAN via arping (works even when iPhone screen is off) + ping fallback.
+# Kobo N905B Ultra-Stable Bidirectional LAN iPhone Presence Detector
+# Wi-Fi stays in idle 802.11 PSM (no wpa_supplicant/driver teardown) so probes take <2s and never wedge Linux 2.6.35.
 # Usage:
-#   kobo-presence.sh check [IP]       -> exit 0 if online, 1 if offline (assumes Wi-Fi is up)
-#   kobo-presence.sh away_probe [IP]  -> run while unlocked: if IP offline (confirmed after 5s retry),
-#                                        request kobo-gallery to enter lock mode via /tmp/kobo-req-lock + SIGHUP
-#   kobo-presence.sh wake_probe [IP]  -> run while locked: briefly wake Wi-Fi, probe IP:
-#                                        if online -> send SIGUSR2 to unlock kobo-gallery
-#                                        if offline & still locked -> turn Wi-Fi back down
+#   kobo-presence.sh check [IP]
+#   kobo-presence.sh away_probe [IP]  (every 10m while unlocked)
+#   kobo-presence.sh wake_probe [IP]  (every 1m while locked)
 
+export PATH="/sbin:/usr/sbin:/bin:/usr/bin:$PATH"
 BASE=/mnt/onboard/.adds/kobo-dashboard-web
 CONF="$BASE/automation.conf"
-WIFI_SH="$BASE/kobo-wifi.sh"
 PIDFILE=/tmp/kobo-gallery.pid
 LOCK_FLAG=/tmp/kobo-locked
 REQ_LOCK_FLAG=/tmp/kobo-req-lock
@@ -37,11 +34,16 @@ detect_iface() {
     echo "eth0"
 }
 
+wifi_is_up() {
+    /sbin/ifconfig "$1" 2>/dev/null | grep -q "UP " && \
+    /sbin/ifconfig "$1" 2>/dev/null | grep -q "inet addr:"
+}
+
 check_host_once() {
     TARGET="$1"
     IFACE=$(detect_iface)
 
-    # 1. ARP probe (most reliable for sleeping iPhones on same LAN)
+    # 1. ARP probe (works even when iPhone screen is off)
     if command -v arping >/dev/null 2>&1; then
         if arping -c 2 -w 2 -I "$IFACE" "$TARGET" >/dev/null 2>&1; then
             return 0
@@ -69,7 +71,7 @@ acquire_lock() {
         case "$OLD_TS" in ''|*[!0-9]*) OLD_TS=0 ;; esac
         if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
             AGE=$((NOW_S - OLD_TS))
-            if [ "$OLD_TS" -gt 0 ] && [ "$AGE" -ge 45 ]; then
+            if [ "$OLD_TS" -gt 0 ] && [ "$AGE" -ge 30 ]; then
                 kill -9 "$OLD_PID" 2>/dev/null || true
             else
                 exit 0
@@ -93,21 +95,16 @@ case "$ACTION" in
 
     away_probe)
         acquire_lock
-        # Only run if currently unlocked
         [ -f "$LOCK_FLAG" ] && exit 0
-
         IFACE=$(detect_iface)
-        # If Kobo itself lost Wi-Fi IP, do not falsely assume iPhone left
-        if ! /sbin/ifconfig "$IFACE" 2>/dev/null | grep -q "inet addr:"; then
-            exit 0
-        fi
+        wifi_is_up "$IFACE" || exit 0
 
         if check_host_once "$IPHONE_IP"; then
             record_result "ONLINE" "$IPHONE_IP"
             exit 0
         fi
 
-        # Double-check after 5s to avoid single-packet jitter
+        # Double-check after 5s to avoid transient packet loss
         sleep 5
         [ -f "$LOCK_FLAG" ] && exit 0
         if check_host_once "$IPHONE_IP"; then
@@ -115,7 +112,6 @@ case "$ACTION" in
             exit 0
         fi
 
-        # Confirmed offline -> request kobo-gallery to lock
         record_result "OFFLINE_LOCK" "$IPHONE_IP"
         touch "$REQ_LOCK_FLAG"
         if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
@@ -126,22 +122,11 @@ case "$ACTION" in
 
     wake_probe)
         acquire_lock
-        # Only run if still locked
         [ -f "$LOCK_FLAG" ] || exit 0
-
         IFACE=$(detect_iface)
-        WAS_DOWN=0
-        if ! /sbin/ifconfig "$IFACE" 2>/dev/null | grep -q "inet addr:"; then
-            WAS_DOWN=1
-            /bin/sh "$WIFI_SH" probe >/dev/null 2>&1
-            TRIES=0
-            while [ "$TRIES" -lt 4 ]; do
-                if /sbin/ifconfig "$IFACE" 2>/dev/null | grep -q "inet addr:"; then
-                    break
-                fi
-                sleep 1
-                TRIES=$((TRIES + 1))
-            done
+        if ! wifi_is_up "$IFACE"; then
+            record_result "NO_WIFI" "$IPHONE_IP"
+            exit 1
         fi
 
         if check_host_once "$IPHONE_IP"; then
@@ -153,9 +138,6 @@ case "$ACTION" in
         fi
 
         record_result "OFFLINE" "$IPHONE_IP"
-        if [ "$WAS_DOWN" = "1" ] && [ -f "$LOCK_FLAG" ]; then
-            /bin/sh "$WIFI_SH" down >/dev/null 2>&1
-        fi
         exit 1
         ;;
 esac

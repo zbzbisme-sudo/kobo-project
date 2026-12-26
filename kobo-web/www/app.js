@@ -28,6 +28,7 @@ function batStatusCn(s) {
 // --- Tabs ---
 const tabs = {
   sched: { btn: document.querySelector('#tab-sched'), panel: document.querySelector('#panel-sched') },
+  tracker: { btn: document.querySelector('#tab-tracker'), panel: document.querySelector('#panel-tracker') },
   cast: { btn: document.querySelector('#tab-cast'), panel: document.querySelector('#panel-cast') },
   device: { btn: document.querySelector('#tab-device'), panel: document.querySelector('#panel-device') },
 };
@@ -40,22 +41,35 @@ function switchTab(name) {
     obj.panel.classList.toggle('hidden', !active);
   });
   if (name === 'sched') loadRules();
-  if (name === 'device') { loadStatus(); loadAutomation(); }
+  if (name === 'tracker') loadTracker();
+  if (name === 'device') loadStatus();
 }
 
 Object.entries(tabs).forEach(([k, obj]) => {
   obj.btn.addEventListener('click', () => switchTab(k));
 });
 
+// --- Unified API helper (/cgi-bin/api.cgi) ---
+async function apiCall(mod, params = {}, bodyText = null, method = null) {
+  const sp = new URLSearchParams({ m: mod, ...params, _t: String(Date.now()) });
+  const opts = { cache: 'no-store' };
+  const inferredPost = bodyText !== null || (params.action && params.action !== 'list' && params.action !== 'get');
+  opts.method = method || (inferredPost ? 'POST' : 'GET');
+  if (bodyText !== null) {
+    opts.headers = { 'Content-Type': 'text/plain; charset=utf-8' };
+    opts.body = bodyText;
+  }
+  const res = await fetch('/cgi-bin/api.cgi?' + sp.toString(), opts);
+  const data = await res.json();
+  if (!res.ok || !data.ok) throw new Error(data.error || '请求失败');
+  return data;
+}
+
 // --- Live Status Telemetry ---
 async function loadStatus(action = '') {
   try {
-    const url = action
-      ? `/cgi-bin/status.cgi?action=${encodeURIComponent(action)}`
-      : `/cgi-bin/status.cgi?_t=${Date.now()}`;
-    const res = await fetch(url, { method: action ? 'POST' : 'GET', cache: 'no-store' });
-    const d = await res.json();
-    if (!d.ok) return d;
+    const params = action ? { action } : {};
+    const d = await apiCall('status', params, null, action ? 'POST' : 'GET');
 
     deviceState = { isoWday: d.isoWday || 0, mday: d.mday || 0, ip: d.ip || '' };
 
@@ -309,9 +323,8 @@ function renderRules(rules) {
 
 async function loadRules() {
   try {
-    const res = await fetch(`/cgi-bin/schedule.cgi?action=list&_t=${Date.now()}`, { cache: 'no-store' });
-    const data = await res.json();
-    if (data.ok) renderRules(data.rules);
+    const data = await apiCall('schedule', { action: 'list' });
+    renderRules(data.rules);
   } catch (e) {
     schedStatus.textContent = '加载失败：' + e.message;
   }
@@ -335,10 +348,7 @@ async function addRule() {
   schedAdd.disabled = true;
   schedStatus.textContent = '正在保存并同步至 Kobo…';
   try {
-    const url = `/cgi-bin/schedule.cgi?action=add&type=${schedType}&value=${encodeURIComponent(vals.join(','))}`;
-    const res = await fetch(url, { method: 'POST', body: title });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || '保存失败');
+    const data = await apiCall('schedule', { action: 'add', type: schedType, value: vals.join(',') }, title, 'POST');
     schedTitle.value = '';
     renderRules(data.rules);
     schedStatus.textContent = '已保存并实时同步到 Kobo 屏幕。';
@@ -352,9 +362,7 @@ async function addRule() {
 async function deleteRule(id) {
   schedStatus.textContent = '正在删除…';
   try {
-    const res = await fetch('/cgi-bin/schedule.cgi?action=delete&id=' + encodeURIComponent(id), { method: 'POST' });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || '删除失败');
+    const data = await apiCall('schedule', { action: 'delete', id }, null, 'POST');
     renderRules(data.rules);
     schedStatus.textContent = '已删除并同步到 Kobo。';
   } catch (e) {
@@ -503,9 +511,7 @@ document.querySelector('#btn-weather').addEventListener('click', async () => {
 document.querySelector('#btn-synctime').addEventListener('click', async () => {
   devFeedback.textContent = '正在同步手机时间…';
   try {
-    const res = await fetch('/cgi-bin/time.cgi?ts=' + encodeURIComponent(formatLocalTimestamp()), { method: 'POST' });
-    const data = await res.json();
-    if (!data.ok) throw new Error(data.error || '同步失败');
+    const data = await apiCall('time', { ts: formatLocalTimestamp() }, null, 'POST');
     devFeedback.textContent = '已同步时间：' + data.synced;
     loadStatus();
   } catch (e) {
@@ -516,9 +522,7 @@ document.querySelector('#btn-synctime').addEventListener('click', async () => {
 document.querySelector('#btn-wake').addEventListener('click', async () => {
   devFeedback.textContent = '正在唤醒 Kobo 主桌面…';
   try {
-    const res = await fetch('/cgi-bin/gallery.cgi', { method: 'POST' });
-    const data = await res.json();
-    if (!res.ok || !data.ok) throw new Error(data.error || '启动失败');
+    await apiCall('wake', {}, null, 'POST');
     devFeedback.textContent = '已唤醒 Kobo 主桌面。';
     loadStatus();
   } catch (e) {
@@ -542,5 +546,279 @@ document.querySelector('#btn-copy-ssh').addEventListener('click', async () => {
   }
 });
 
+// --- Progress Tracker ---
+let trackerTasks = [];
+let selectedTaskId = '';
+let defaultSubWeight = 1;
+
+const trTaskName = document.querySelector('#tr-task-name');
+const trTaskAdd = document.querySelector('#tr-task-add');
+const trTaskList = document.querySelector('#tr-task-list');
+const trDetailCard = document.querySelector('#tr-detail-card');
+const trCurTitle = document.querySelector('#tr-cur-title');
+const trCurSummary = document.querySelector('#tr-cur-summary');
+const trCurBar = document.querySelector('#tr-cur-bar');
+const trSubInput = document.querySelector('#tr-sub-input');
+const trSubAdd = document.querySelector('#tr-sub-add');
+const trSubList = document.querySelector('#tr-sub-list');
+const trStatus = document.querySelector('#tr-status');
+const trGenPre = document.querySelector('#tr-gen-pre');
+const trGenStart = document.querySelector('#tr-gen-start');
+const trGenEnd = document.querySelector('#tr-gen-end');
+const trGenSuf = document.querySelector('#tr-gen-suf');
+const trGenBtn = document.querySelector('#tr-gen-btn');
+
+document.querySelectorAll('.tr-wpill').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    defaultSubWeight = Number(btn.dataset.w) || 1;
+    document.querySelectorAll('.tr-wpill').forEach((b) => b.classList.toggle('active', b === btn));
+  });
+});
+
+function calcTaskProgress(task) {
+  const subs = task.subtasks || [];
+  let doneCnt = 0, doneW = 0, totalW = 0;
+  for (const s of subs) {
+    const w = Number(s.weight) || 1;
+    totalW += w;
+    if (s.done) {
+      doneCnt++;
+      doneW += w;
+    }
+  }
+  const pct = totalW > 0 ? Math.round((doneW * 1000) / totalW) / 10 : 0;
+  const pctText = Number.isInteger(pct) ? `${pct}%` : `${pct.toFixed(1)}%`;
+  return { count: subs.length, doneCnt, doneW, totalW, pct, pctText };
+}
+
+function renderTracker() {
+  trTaskList.innerHTML = '';
+  if (!trackerTasks.length) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = '暂无追踪任务，可在上方输入课程或项目名称新建。';
+    trTaskList.appendChild(li);
+    trDetailCard.classList.add('hidden');
+    selectedTaskId = '';
+    return;
+  }
+
+  if (!trackerTasks.some((t) => t.id === selectedTaskId)) {
+    selectedTaskId = trackerTasks[0].id;
+  }
+
+  for (const t of trackerTasks) {
+    const p = calcTaskProgress(t);
+    const li = document.createElement('li');
+    li.className = 'tr-task-item' + (t.id === selectedTaskId ? ' active' : '');
+
+    const top = document.createElement('div');
+    top.className = 'tr-task-top';
+
+    const name = document.createElement('span');
+    name.className = 'tr-task-name';
+    name.textContent = t.name;
+
+    const meta = document.createElement('div');
+    meta.className = 'tr-task-meta';
+    const pct = document.createElement('span');
+    pct.textContent = `${p.pctText} (${p.doneCnt}/${p.count})`;
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'tr-sub-del';
+    del.textContent = '删除';
+    del.addEventListener('click', (e) => {
+      e.stopPropagation();
+      delTrackerTask(t.id);
+    });
+    meta.appendChild(pct);
+    meta.appendChild(del);
+
+    top.appendChild(name);
+    top.appendChild(meta);
+
+    const track = document.createElement('div');
+    track.className = 'tr-bar-track';
+    const fill = document.createElement('div');
+    fill.className = 'tr-bar-fill';
+    fill.style.width = `${p.pct}%`;
+    track.appendChild(fill);
+
+    li.appendChild(top);
+    li.appendChild(track);
+    li.addEventListener('click', () => {
+      selectedTaskId = t.id;
+      renderTracker();
+    });
+    trTaskList.appendChild(li);
+  }
+
+  const cur = trackerTasks.find((t) => t.id === selectedTaskId);
+  if (!cur) {
+    trDetailCard.classList.add('hidden');
+    return;
+  }
+  const cp = calcTaskProgress(cur);
+  trDetailCard.classList.remove('hidden');
+  trCurTitle.textContent = cur.name;
+  trCurSummary.textContent = `${cp.pctText} · ${cp.doneCnt}/${cp.count}项 · 权重${cp.doneW}/${cp.totalW}`;
+  trCurBar.style.width = `${cp.pct}%`;
+
+  trSubList.innerHTML = '';
+  const subs = cur.subtasks || [];
+  if (!subs.length) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = '暂无子任务，可在上方粘贴目录或编号一键生成。';
+    trSubList.appendChild(li);
+    return;
+  }
+
+  for (const s of subs) {
+    const li = document.createElement('li');
+    li.className = 'tr-sub-item' + (s.done ? ' done' : '');
+
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'tr-sub-check';
+    cb.checked = !!s.done;
+    cb.addEventListener('change', () => toggleTrackerSub(s.id));
+
+    const title = document.createElement('span');
+    title.className = 'tr-sub-title';
+    title.textContent = s.title;
+
+    const wgroup = document.createElement('div');
+    wgroup.className = 'tr-sub-weights';
+    for (const wv of [1, 2, 3]) {
+      const wb = document.createElement('button');
+      wb.type = 'button';
+      wb.className = 'tr-wmini' + (Number(s.weight) === wv ? ' active' : '');
+      wb.textContent = `×${wv}`;
+      wb.addEventListener('click', () => setTrackerWeight(s.id, wv));
+      wgroup.appendChild(wb);
+    }
+
+    const del = document.createElement('button');
+    del.type = 'button';
+    del.className = 'tr-sub-del';
+    del.textContent = '删';
+    del.addEventListener('click', () => delTrackerSub(s.id));
+
+    li.appendChild(cb);
+    li.appendChild(title);
+    li.appendChild(wgroup);
+    li.appendChild(del);
+    trSubList.appendChild(li);
+  }
+}
+
+async function trackerRequest(params, bodyText = null) {
+  const data = await apiCall('tracker', params, bodyText);
+  trackerTasks = data.tasks || [];
+  renderTracker();
+  return data;
+}
+
+async function loadTracker() {
+  try {
+    await trackerRequest({ action: 'list' });
+  } catch (e) {
+    trStatus.textContent = '加载进度追踪失败：' + e.message;
+  }
+}
+
+async function delTrackerTask(id) {
+  try {
+    await trackerRequest({ action: 'del_task', id });
+    trStatus.textContent = '已删除任务并同步到 Kobo。';
+  } catch (e) {
+    trStatus.textContent = '删除失败：' + e.message;
+  }
+}
+
+async function toggleTrackerSub(id) {
+  try {
+    await trackerRequest({ action: 'toggle_sub', id });
+  } catch (e) {
+    trStatus.textContent = '切换失败：' + e.message;
+  }
+}
+
+async function setTrackerWeight(id, w) {
+  try {
+    await trackerRequest({ action: 'set_weight', id, weight: String(w) });
+  } catch (e) {
+    trStatus.textContent = '修改权重失败：' + e.message;
+  }
+}
+
+async function delTrackerSub(id) {
+  try {
+    await trackerRequest({ action: 'del_sub', id });
+  } catch (e) {
+    trStatus.textContent = '删除失败：' + e.message;
+  }
+}
+
+trTaskAdd.addEventListener('click', async () => {
+  const name = trTaskName.value.trim();
+  if (!name) { trStatus.textContent = '请输入任务名称。'; return; }
+  trTaskAdd.disabled = true;
+  try {
+    const prevIds = new Set(trackerTasks.map((t) => t.id));
+    await trackerRequest({ action: 'add_task' }, name);
+    const added = trackerTasks.find((t) => !prevIds.has(t.id));
+    if (added) {
+      selectedTaskId = added.id;
+      renderTracker();
+    }
+    trTaskName.value = '';
+    trStatus.textContent = `已新建「${name}」。`;
+  } catch (e) {
+    trStatus.textContent = '新建失败：' + e.message;
+  } finally {
+    trTaskAdd.disabled = false;
+  }
+});
+
+trSubAdd.addEventListener('click', async () => {
+  if (!selectedTaskId) return;
+  const text = trSubInput.value.trim();
+  if (!text) { trStatus.textContent = '请输入至少一条子任务。'; return; }
+  trSubAdd.disabled = true;
+  try {
+    await trackerRequest({ action: 'add_sub', task_id: selectedTaskId, weight: String(defaultSubWeight) }, text);
+    trSubInput.value = '';
+    trStatus.textContent = `已添加并同步（默认权重 ×${defaultSubWeight}）。`;
+  } catch (e) {
+    trStatus.textContent = '添加失败：' + e.message;
+  } finally {
+    trSubAdd.disabled = false;
+  }
+});
+
+trGenBtn.addEventListener('click', async () => {
+  if (!selectedTaskId) return;
+  const pre = trGenPre.value || '';
+  const suf = trGenSuf.value || '';
+  const s = Math.max(1, parseInt(trGenStart.value, 10) || 1);
+  const e = Math.max(s, Math.min(s + 99, parseInt(trGenEnd.value, 10) || s));
+  const lines = [];
+  const pad = e >= 10 ? 2 : 1;
+  for (let i = s; i <= e; i++) {
+    lines.push(`${pre}${String(i).padStart(pad, '0')}${suf}`);
+  }
+  trGenBtn.disabled = true;
+  try {
+    await trackerRequest({ action: 'add_sub', task_id: selectedTaskId, weight: String(defaultSubWeight) }, lines.join('\n'));
+    trStatus.textContent = `已生成 ${lines.length} 条子任务并同步到 Kobo。`;
+  } catch (err) {
+    trStatus.textContent = '生成失败：' + err.message;
+  } finally {
+    trGenBtn.disabled = false;
+  }
+});
+
 // Initial load
-loadStatus().then(() => { loadRules(); });
+loadStatus().then(() => { loadRules(); loadTracker(); });

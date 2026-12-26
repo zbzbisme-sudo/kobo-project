@@ -1,6 +1,6 @@
 # Kobo N905B 半智能墨水屏终端 — 完整开发日志与维护手册
 
-> **最后更新**：2026-12-08  
+> **最后更新**：2026-12-25  
 > **备份路径**：`OneDrive/开发备份/Kobo project`  
 > **实机地址**：`192.168.0.223`（部署目录 `/mnt/onboard/.adds/kobo-dashboard-web`）
 
@@ -123,31 +123,28 @@ Kobo project/
 │   └── build_dropbear.sh                    # Dropbear SSH/SCP 静态交叉编译脚本
 ├── kobo-gallery/
 │   ├── Makefile                             # zig cc arm-linux-musleabihf 静态编译脚本
-│   ├── kobo-gallery.c                       # 统一主控程序（FBInk + 天气图表 + 事项 + 地球ONLINE + 图库 + 锁屏）
+│   ├── kobo-gallery.c                       # 统一主控程序（FBInk + 天气图表 + 事项 + 地球ONLINE + 学习打卡 + 进度追踪 + 图库 + 锁屏）
 │   ├── kobo-gallery                         # 最新 ARMv7 静态编译产物
 │   └── third_party/fbink/                   # fbink.h 与静态库 libfbink.a
 └── kobo-web/
     ├── README.md                            # 部署说明
-    ├── kobo-boot.sh                         # 开机接管与保活脚本
-    ├── kobo-dashboard-httpd.sh              # 8080 端口 httpd 启动脚本（同步拉起 kobo-ssh.sh）
-    ├── kobo-gallery-launch.sh               # 主控启动/唤醒脚本（拷贝至 /tmp 运行）
+    ├── kobo-ctl.sh                          # 统一服务管理入口（start-web/start-ssh/start-ui/restart-ui/wake-ui/status）
+    ├── kobo-boot.sh                         # 开机接管与保活脚本（调用 kobo-ctl.sh）
+    ├── kobo-dashboard-httpd.sh              # /etc/init.d/ssh 启动垫片（转发至 kobo-ctl.sh）
     ├── kobo-ssh.sh                          # Dropbear SSH（22 端口）及 fbink/curl/scp 软链初始化
-    ├── kobo-sync.sh                         # 24h 对时 + 3h 天气（含 48h 逐小时预报）拉取
-    ├── kobo-presence.sh                     # iPhone 局域网双向在场检测脚本
-    ├── kobo-wifi.sh                         # Wi-Fi / iPhone 热点连接与锁屏断网省电
+    ├── kobo-sync.sh                         # 24h 对时 + 3h 天气（单遍 awk 解析）+ 10m iCloud ICS 日历同步
+    ├── kobo-presence.sh                     # iPhone 局域网双向在场检测脚本（锁屏 1m 解锁 / 亮屏 10m 锁屏）
+    ├── kobo-wifi.sh                         # Wi-Fi / iPhone 热点连接管理
+    ├── calendar.conf                        # iCloud 公共日历 ICS 订阅地址
     ├── wpa_supplicant.conf.example          # iPhone 热点 + 家庭 Wi-Fi 双优先级模板
     ├── bin/                                 # ARMv7 musl 静态二进制：kobo-gallery / fbink / curl / dropbearmulti
     ├── etc/cacert.pem                       # Mozilla CA 根证书包
-    ├── fonts/wqy-microhei.ttc               # 文泉驿微米黑开源中文字体
-    └── www/                                 # 8080 端口三标签 Web 控制台
+    ├── fonts/wqy-microhei.ttc               # 文泉驿微米黑 + NotoEmoji 黑白矢量合并字体
+    └── www/                                 # 8080 端口四标签 Web 控制台（重复事项/进度追踪/照片投屏/设备管理）
         ├── index.html / style.css / app.js
         └── cgi-bin/
-            ├── status.cgi                   # 实时设备状态与手动刷新天气接口
-            ├── schedule.cgi                 # 每周/每月多选重复事项增删查接口（schedule.tsv）
-            ├── automation.cgi               # 定时锁屏与 iPhone 在场检测配置接口（automation.conf）
-            ├── display.cgi                  # 接收 960,000 字节 RGB565 投屏裸流
-            ├── gallery.cgi                  # 唤醒 / 拉起主控界面
-            └── time.cgi                     # 手机手动对时接口
+            ├── api.cgi                      # 统一 JSON API 入口（status/time/wake/schedule/tracker）
+            └── display.cgi                  # 接收 960,000 字节 RGB565 投屏裸流
 ```
 
 ---
@@ -170,8 +167,8 @@ ssh root@192.168.0.223
 scp kobo-gallery/kobo-gallery root@192.168.0.223:/mnt/onboard/.adds/kobo-dashboard-web/bin/
 scp kobo-web/www/index.html kobo-web/www/app.js kobo-web/www/style.css root@192.168.0.223:/mnt/onboard/.adds/kobo-dashboard-web/www/
 
-# 远程热重启主控 UI
-ssh root@192.168.0.223 'kill "$(cat /tmp/kobo-gallery.pid)" 2>/dev/null; sleep 1; /bin/sh /mnt/onboard/.adds/kobo-dashboard-web/kobo-gallery-launch.sh'
+# 远程热重启主控 UI 与查看状态
+ssh root@192.168.0.223 '/bin/sh /mnt/onboard/.adds/kobo-dashboard-web/kobo-ctl.sh restart-ui && /bin/sh /mnt/onboard/.adds/kobo-dashboard-web/kobo-ctl.sh status'
 ```
 
 ### 3. 远程抓取墨水屏实时画面
@@ -189,3 +186,24 @@ CITY="Tokyo"
 
 ### 5. 救援开关（Failsafe）
 如需跳过自研 UI 恢复原厂状态，在 `/mnt/onboard/` 根目录新建空文件 `RESCUE` 并重启即可。
+
+---
+
+## 十、2026-12-26 更新：Sony Xperia Antigravity 额度桥接与极简双环
+
+### 1. 架构方案
+- **中继节点**：同局域网常驻 Sony Xperia XZ Premium（`192.168.0.213`，LineageOS 20 / Android 13 ARM64 + Alpine Linux 3.24 chroot）。
+- **兼容结论**：Alpine `musl` 安装 `gcompat` 后运行 `linux_arm64` 版 `agy` 缺少 `__lseek`/`__read`/`__open`/`pvalloc` 符号；改用官方原生 `android_arm64` Bionic 构建（`v1.6.4`，`/data/local/agy/antigravity`）。
+- **L1 采集守护**：`xperia-bridge/99-agy-kobo.sh`（部署于 `/data/adb/service.d/`），每 10 分钟或收到 `force.req` 触发文件时执行 `HOME=/data/local/agy /data/local/agy/antigravity usage --json` 写入共享目录，并按 PID 文件 `/run/agy-kobo-http.pid` 保活 HTTP 桥接（`oom_score_adj=-500`）。
+- **L3 HTTP 桥接**：`xperia-bridge/server.py`（部署于 `/opt/services/agy-kobo/`，监听 `0.0.0.0:8095`），提供 `GET /quota`（支持 `?force=1`，60s 手动冷却、540s 缓存 TTL），解析 `command.data.groups[].buckets[]` 输出 `VALID`、`H5_PCT`、`WK_PCT`、`H5_RESET_TS`、`WK_RESET_TS`、`LABEL`。
+
+### 2. Kobo 端集成
+- **同步与配置**：`kobo-web/kobo-sync.sh` 新增 `sync_quota()`、`quota` 与 `periodic`（合并 10 分钟亮屏日历 + 额度同步，避免 `kobo-sync.lock` 冲突）；新增 `kobo-web/quota.conf`（默认 `http://192.168.0.213:8095/quota`）。
+- **极简双环 UI**（`kobo-gallery/kobo-gallery.c`）：
+  - 顶部状态栏保持两栏（`WiFi IP` + `电量`）；右下角学习卡片下半部（`y=688..770`）替换原副标题为细分割线 + 两个顺时针圆环进度条（`cx=438/526, cy=722, r=24, thick=5`），左环 `5h`、右环 `周`，百分比居中显示。
+  - 新增 `draw_ring_marker()`：在 `5h`（`18000s`）与 `周`（`604800s`）两环外沿绘制向内实心黑三角与环内反色细刻度，按 `剩余秒数 / 周期秒数` 自动转动，直观对比额度余量与时间进度。
+  - 点击双环区域（`x>=374, y>=688`）触发 `quota force` 局部刷新；点击卡片上半部仍为手动记录学习时长。
+
+### 3. 存储占用快照（2026-12-26）
+- Kobo `/mnt/onboard`：`277.8M / 14.0G`（`2%`）；`kobo-dashboard-web` 约 `11.1M`，`/mnt/onboard/gallery` 约 `9.2M`，`/tmp` 约 `4.4M`。
+- Xperia `/data`：`14G / 50G`（`28%`）；`/data/local/agy` 约 `279M`，`/opt/services/agy-kobo` 约 `72K`。
